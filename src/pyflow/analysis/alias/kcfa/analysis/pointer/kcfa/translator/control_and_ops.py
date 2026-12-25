@@ -16,6 +16,7 @@ from pyflow.ir.canonical import (
     CompareOp,
     CompareOpKind,
     ConstOperand,
+    ContainerKind,
     Copy,
     FormatString,
     GuardNarrow,
@@ -118,6 +119,57 @@ UNARYOP_TABLE: Dict[UnaryOpKind, str] = {
     UnaryOpKind.NEG: "__neg__",
     UnaryOpKind.NOT: "__bool__",
     UnaryOpKind.INVERT: "__invert__",
+}
+
+_CONTAINER_KIND_TO_ALLOC: Dict[ContainerKind, AllocKind] = {
+    ContainerKind.LIST: AllocKind.LIST,
+    ContainerKind.TUPLE: AllocKind.TUPLE,
+    ContainerKind.SET: AllocKind.SET,
+}
+_CYCLE_SENTINEL = object()
+_EXACT_SCALAR_TAGS: Dict[type, str] = {
+    int: "int",
+    bool: "bool",
+    float: "float",
+    str: "str",
+    bytes: "bytes",
+    type(None): "none",
+    complex: "complex",
+}
+_SAFE_COMPARE_SCALAR_TAGS = frozenset({"int", "bool", "float", "str", "bytes", "none", "complex"})
+_SET_CLOSED_BINOPS = frozenset(
+    {BinaryOpKind.BITOR, BinaryOpKind.BITAND, BinaryOpKind.BITXOR, BinaryOpKind.SUB}
+)
+_CONTAINER_CLOSED_BINOPS = _SET_CLOSED_BINOPS | frozenset({BinaryOpKind.ADD})
+_INT_CLOSED_BINOPS = frozenset(
+    {
+        BinaryOpKind.ADD,
+        BinaryOpKind.SUB,
+        BinaryOpKind.MULT,
+        BinaryOpKind.FLOORDIV,
+        BinaryOpKind.MOD,
+        BinaryOpKind.LSHIFT,
+        BinaryOpKind.RSHIFT,
+        BinaryOpKind.BITOR,
+        BinaryOpKind.BITXOR,
+        BinaryOpKind.BITAND,
+    }
+)
+_FLOAT_CLOSED_BINOPS = frozenset(
+    {
+        BinaryOpKind.ADD,
+        BinaryOpKind.SUB,
+        BinaryOpKind.MULT,
+        BinaryOpKind.DIV,
+        BinaryOpKind.FLOORDIV,
+        BinaryOpKind.MOD,
+    }
+)
+_SCALAR_TAG_TO_ALLOC: Dict[str, AllocKind] = {
+    "int": AllocKind.INTEGER,
+    "float": AllocKind.FLOAT,
+    "str": AllocKind.STRING,
+    "bool": AllocKind.BOOLEAN,
 }
 
 
@@ -681,64 +733,280 @@ class _ControlAndOpsTranslationMixin:
             return True, self._scope_const_values[op]
         return False, None
 
-    def _static_binary_result_kind(self, instr: BinaryOp) -> Optional[AllocKind]:
-        has_l, lv = self._exact_const_operand_value(instr.left)
-        has_r, rv = self._exact_const_operand_value(instr.right)
-        if not (has_l and has_r):
+    @staticmethod
+    def _static_container_binop_kind(
+        op: BinaryOpKind, lk: AllocKind, rk: AllocKind
+    ) -> Optional[AllocKind]:
+        if op is BinaryOpKind.BITOR:
+            if lk is AllocKind.DICT and rk is AllocKind.DICT:
+                return AllocKind.DICT
+            if lk is AllocKind.SET and rk is AllocKind.SET:
+                return AllocKind.SET
             return None
-        lt, rt = type(lv), type(rv)
-        op = instr.op
-        if lt in (int, bool) and rt in (int, bool):
-            if op is BinaryOpKind.DIV:
-                return AllocKind.FLOAT
-            if op is BinaryOpKind.POW:
-                if rv >= 0:
-                    return AllocKind.INTEGER
-                return AllocKind.FLOAT
-            if op in (
-                BinaryOpKind.ADD,
-                BinaryOpKind.SUB,
-                BinaryOpKind.MULT,
-                BinaryOpKind.FLOORDIV,
-                BinaryOpKind.MOD,
-                BinaryOpKind.LSHIFT,
-                BinaryOpKind.RSHIFT,
-                BinaryOpKind.BITOR,
-                BinaryOpKind.BITXOR,
-                BinaryOpKind.BITAND,
-            ):
-                return AllocKind.INTEGER
+        if op is BinaryOpKind.ADD:
+            if lk is AllocKind.LIST and rk is AllocKind.LIST:
+                return AllocKind.LIST
+            if lk is AllocKind.TUPLE and rk is AllocKind.TUPLE:
+                return AllocKind.TUPLE
             return None
-        if lt in (int, bool, float) and rt in (int, bool, float):
-            if op in (
-                BinaryOpKind.ADD,
-                BinaryOpKind.SUB,
-                BinaryOpKind.MULT,
-                BinaryOpKind.DIV,
-                BinaryOpKind.FLOORDIV,
-                BinaryOpKind.MOD,
-            ):
-                return AllocKind.FLOAT
-            return None
-        if lt is str and rt is str and op is BinaryOpKind.ADD:
-            return AllocKind.STRING
-        if op is BinaryOpKind.MULT and (
-            (lt is str and rt in (int, bool)) or (rt is str and lt in (int, bool))
-        ):
-            return AllocKind.STRING
+        if op in _SET_CLOSED_BINOPS and lk is AllocKind.SET and rk is AllocKind.SET:
+            return AllocKind.SET
         return None
 
-    def _is_guaranteed_builtin_container_reg(self, op: object) -> bool:
-        if not isinstance(op, Reg) or op.storage not in (
-            StorageKind.LOCAL_SSA,
-            StorageKind.TEMPORARY,
+    def _guaranteed_builtin_container_kind(
+        self,
+        op: object,
+        seen: Optional[frozenset[Reg]] = None,
+        use_instr: Optional[IRInstr] = None,
+        _budget: Optional[List[int]] = None,
+    ) -> object:
+        """Return exact builtin container ``AllocKind`` iff every safe def yields it."""
+        if not isinstance(op, Reg):
+            return None
+        if _budget is None:
+            _budget = [64]
+        if _budget[0] <= 0:
+            return None
+        _budget[0] -= 1
+        if seen is None:
+            seen = frozenset()
+        if op in seen:
+            return _CYCLE_SENTINEL
+        defs = self._safe_defs_for_reg(op, use_instr=use_instr)
+        if not defs:
+            return None
+        next_seen = seen | {op}
+        result: Optional[AllocKind] = None
+        for ins in defs:
+            if isinstance(ins, AllocDict):
+                kind: object = AllocKind.DICT
+            elif isinstance(ins, AllocSequence):
+                kind = _CONTAINER_KIND_TO_ALLOC[ins.kind]
+            elif isinstance(ins, Copy) and isinstance(ins.src, Reg):
+                kind = self._guaranteed_builtin_container_kind(
+                    ins.src, next_seen, use_instr=ins, _budget=_budget
+                )
+            elif isinstance(ins, Phi) and ins.incoming:
+                phi_kind: Optional[AllocKind] = None
+                for _, inc_op in ins.incoming:
+                    inc_kind = self._guaranteed_builtin_container_kind(
+                        inc_op, next_seen, use_instr=ins, _budget=_budget
+                    )
+                    if inc_kind is _CYCLE_SENTINEL:
+                        continue
+                    if not isinstance(inc_kind, AllocKind):
+                        return None
+                    if phi_kind is None:
+                        phi_kind = inc_kind
+                    elif phi_kind is not inc_kind:
+                        return None
+                kind = _CYCLE_SENTINEL if phi_kind is None else phi_kind
+            elif isinstance(ins, BinaryOp) and ins.op in _CONTAINER_CLOSED_BINOPS:
+                lk = self._guaranteed_builtin_container_kind(
+                    ins.left, next_seen, use_instr=ins, _budget=_budget
+                )
+                rk = self._guaranteed_builtin_container_kind(
+                    ins.right, next_seen, use_instr=ins, _budget=_budget
+                )
+                if lk is _CYCLE_SENTINEL and isinstance(rk, AllocKind):
+                    kind = self._static_container_binop_kind(ins.op, rk, rk)
+                elif rk is _CYCLE_SENTINEL and isinstance(lk, AllocKind):
+                    kind = self._static_container_binop_kind(ins.op, lk, lk)
+                elif isinstance(lk, AllocKind) and isinstance(rk, AllocKind):
+                    kind = self._static_container_binop_kind(ins.op, lk, rk)
+                else:
+                    return None
+            else:
+                return None
+            if kind is _CYCLE_SENTINEL:
+                continue
+            if not isinstance(kind, AllocKind):
+                return None
+            if result is None:
+                result = kind
+            elif result is not kind:
+                return None
+        return _CYCLE_SENTINEL if result is None else result
+
+    @staticmethod
+    def _static_scalar_binop_tag(
+        op: BinaryOpKind, lt: str, rt: str, right_op: object = None, exact_right: object = None
+    ) -> Optional[str]:
+        if lt in ("int", "bool") and rt in ("int", "bool"):
+            if op is BinaryOpKind.DIV:
+                return "float"
+            if op is BinaryOpKind.POW:
+                has_r, rv = exact_right if exact_right is not None else (False, None)
+                if has_r and type(rv) in (int, bool):
+                    return "int" if rv >= 0 else "float"
+                return None
+            if op in _INT_CLOSED_BINOPS:
+                return "int"
+            return None
+        if lt in ("int", "bool", "float") and rt in ("int", "bool", "float"):
+            if op in _FLOAT_CLOSED_BINOPS:
+                return "float"
+            return None
+        if lt == "str" and rt == "str" and op is BinaryOpKind.ADD:
+            return "str"
+        if op is BinaryOpKind.MULT and (
+            (lt == "str" and rt in ("int", "bool")) or (rt == "str" and lt in ("int", "bool"))
         ):
-            return False
-        g = self._current_graph
-        if g is None:
-            return False
-        defs = [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == op]
-        return bool(defs) and all(isinstance(ins, (AllocSequence, AllocDict)) for ins in defs)
+            return "str"
+        if lt == "bytes" and rt == "bytes" and op is BinaryOpKind.ADD:
+            return "bytes"
+        if lt == "bytes" and rt in ("int", "bool") and op is BinaryOpKind.MULT:
+            return "bytes"
+        return None
+
+    def _guaranteed_scalar_type_tag(
+        self,
+        op: object,
+        seen: Optional[frozenset[Reg]] = None,
+        use_instr: Optional[IRInstr] = None,
+        _budget: Optional[List[int]] = None,
+    ) -> object:
+        """Return exact builtin scalar tag iff every safe def yields it."""
+        if isinstance(op, ConstOperand):
+            return _EXACT_SCALAR_TAGS.get(type(op.value))
+        if not isinstance(op, Reg):
+            return None
+        if op.storage in (StorageKind.LOCAL_SSA, StorageKind.TEMPORARY):
+            if op in self._scope_const_values:
+                return _EXACT_SCALAR_TAGS.get(type(self._scope_const_values[op]))
+        if _budget is None:
+            _budget = [64]
+        if _budget[0] <= 0:
+            return None
+        _budget[0] -= 1
+        if seen is None:
+            seen = frozenset()
+        if op in seen:
+            return _CYCLE_SENTINEL
+        defs = self._safe_defs_for_reg(op, use_instr=use_instr)
+        if not defs:
+            return None
+        next_seen = seen | {op}
+        result: Optional[str] = None
+        for ins in defs:
+            if isinstance(ins, AssignConst):
+                tag: object = _EXACT_SCALAR_TAGS.get(type(ins.value.value))
+            elif isinstance(ins, Copy) and isinstance(ins.src, Reg):
+                tag = self._guaranteed_scalar_type_tag(
+                    ins.src, next_seen, use_instr=ins, _budget=_budget
+                )
+            elif isinstance(ins, Phi) and ins.incoming:
+                phi_tag: Optional[str] = None
+                for _, inc_op in ins.incoming:
+                    inc_tag = self._guaranteed_scalar_type_tag(
+                        inc_op, next_seen, use_instr=ins, _budget=_budget
+                    )
+                    if inc_tag is _CYCLE_SENTINEL:
+                        continue
+                    if not isinstance(inc_tag, str):
+                        return None
+                    if phi_tag is None:
+                        phi_tag = inc_tag
+                    elif phi_tag != inc_tag:
+                        if {phi_tag, inc_tag} == {"int", "bool"}:
+                            phi_tag = "int"
+                        else:
+                            return None
+                tag = _CYCLE_SENTINEL if phi_tag is None else phi_tag
+            elif isinstance(ins, UnaryOp):
+                if ins.op is UnaryOpKind.NOT:
+                    tag = "bool"
+                else:
+                    sub = self._guaranteed_scalar_type_tag(
+                        ins.operand, next_seen, use_instr=ins, _budget=_budget
+                    )
+                    if sub is _CYCLE_SENTINEL:
+                        tag = _CYCLE_SENTINEL
+                    elif sub in ("int", "bool") and ins.op in (
+                        UnaryOpKind.POS,
+                        UnaryOpKind.NEG,
+                        UnaryOpKind.INVERT,
+                    ):
+                        tag = "int"
+                    elif sub == "float" and ins.op in (UnaryOpKind.POS, UnaryOpKind.NEG):
+                        tag = "float"
+                    else:
+                        return None
+            elif isinstance(ins, CompareOp):
+                if ins.op in (CompareOpKind.IS, CompareOpKind.IS_NOT):
+                    tag = "bool"
+                else:
+                    return None
+            elif isinstance(ins, BinaryOp):
+                lt = self._guaranteed_scalar_type_tag(
+                    ins.left, next_seen, use_instr=ins, _budget=_budget
+                )
+                rt = self._guaranteed_scalar_type_tag(
+                    ins.right, next_seen, use_instr=ins, _budget=_budget
+                )
+                if not (isinstance(lt, str) and isinstance(rt, str)):
+                    return None
+                exact_r = (
+                    self._exact_const_operand_value(ins.right)
+                    if ins.op is BinaryOpKind.POW
+                    else None
+                )
+                tag = self._static_scalar_binop_tag(ins.op, lt, rt, exact_right=exact_r)
+            else:
+                return None
+            if tag is _CYCLE_SENTINEL:
+                continue
+            if not isinstance(tag, str):
+                return None
+            if result is None:
+                result = tag
+            elif result != tag:
+                if {result, tag} == {"int", "bool"}:
+                    result = "int"
+                else:
+                    return None
+        return _CYCLE_SENTINEL if result is None else result
+
+    def _binary_op_handled_exactly_by_builtins(self, instr: BinaryOp) -> bool:
+        """True iff builtin handlers produce the complete exact result without ``AllocConstraint``."""
+        if instr.op in _CONTAINER_CLOSED_BINOPS:
+            lk = self._guaranteed_builtin_container_kind(instr.left, use_instr=instr)
+            rk = self._guaranteed_builtin_container_kind(instr.right, use_instr=instr)
+            if (
+                isinstance(lk, AllocKind)
+                and isinstance(rk, AllocKind)
+                and self._static_container_binop_kind(instr.op, lk, rk) is not None
+            ):
+                return True
+        if instr.op is BinaryOpKind.ADD:
+            lt = self._guaranteed_scalar_type_tag(instr.left, use_instr=instr)
+            rt = self._guaranteed_scalar_type_tag(instr.right, use_instr=instr)
+            return lt == "bytes" and rt == "bytes"
+        if instr.op is BinaryOpKind.MULT:
+            lt = self._guaranteed_scalar_type_tag(instr.left, use_instr=instr)
+            rt = self._guaranteed_scalar_type_tag(instr.right, use_instr=instr)
+            return lt == "bytes" and rt in ("int", "bool")
+        return False
+
+    def _static_binary_result_kind(self, instr: BinaryOp) -> Optional[AllocKind]:
+        lt = self._guaranteed_scalar_type_tag(instr.left, use_instr=instr)
+        rt = self._guaranteed_scalar_type_tag(instr.right, use_instr=instr)
+        if not (isinstance(lt, str) and isinstance(rt, str)):
+            return None
+        exact_r = (
+            self._exact_const_operand_value(instr.right) if instr.op is BinaryOpKind.POW else None
+        )
+        tag = self._static_scalar_binop_tag(instr.op, lt, rt, exact_right=exact_r)
+        if tag is None or tag == "bytes":
+            return None
+        return _SCALAR_TAG_TO_ALLOC.get(tag)
+
+    def _is_guaranteed_builtin_container_reg(
+        self, op: object, use_instr: Optional[IRInstr] = None
+    ) -> bool:
+        return isinstance(
+            self._guaranteed_builtin_container_kind(op, use_instr=use_instr), AllocKind
+        )
 
     def _static_compare_result_kind(self, instr: CompareOp) -> Optional[AllocKind]:
         if instr.op in (CompareOpKind.IS, CompareOpKind.IS_NOT):
@@ -747,26 +1015,30 @@ class _ControlAndOpsTranslationMixin:
             has_r, rv = self._exact_const_operand_value(instr.right)
             if has_r and type(rv) in (str, bytes, tuple, frozenset):
                 return AllocKind.BOOLEAN
-            if self._is_guaranteed_builtin_container_reg(instr.right):
+            if self._is_guaranteed_builtin_container_reg(instr.right, use_instr=instr):
+                return AllocKind.BOOLEAN
+            rt = self._guaranteed_scalar_type_tag(instr.right, use_instr=instr)
+            if rt in ("str", "bytes"):
                 return AllocKind.BOOLEAN
             return None
-        has_l, lv = self._exact_const_operand_value(instr.left)
-        has_r, rv = self._exact_const_operand_value(instr.right)
-        if not (has_l and has_r):
-            return None
-        safe_scalar_types = (int, bool, float, str, bytes, type(None), complex)
-        if type(lv) in safe_scalar_types and type(rv) in safe_scalar_types:
+        lt = self._guaranteed_scalar_type_tag(instr.left, use_instr=instr)
+        rt = self._guaranteed_scalar_type_tag(instr.right, use_instr=instr)
+        if (
+            isinstance(lt, str)
+            and isinstance(rt, str)
+            and lt in _SAFE_COMPARE_SCALAR_TAGS
+            and rt in _SAFE_COMPARE_SCALAR_TAGS
+        ):
             return AllocKind.BOOLEAN
         return None
 
-    def _static_unary_result_kind(self, operand: object, op: UnaryOpKind) -> Optional[AllocKind]:
-        has_val, val = self._exact_const_operand_value(operand)
-        if not has_val:
-            return None
-        vt = type(val)
-        if vt in (int, bool) and op in (UnaryOpKind.POS, UnaryOpKind.NEG, UnaryOpKind.INVERT):
+    def _static_unary_result_kind(
+        self, operand: object, op: UnaryOpKind, use_instr: Optional[IRInstr] = None
+    ) -> Optional[AllocKind]:
+        vt = self._guaranteed_scalar_type_tag(operand, use_instr=use_instr)
+        if vt in ("int", "bool") and op in (UnaryOpKind.POS, UnaryOpKind.NEG, UnaryOpKind.INVERT):
             return AllocKind.INTEGER
-        if vt is float and op in (UnaryOpKind.POS, UnaryOpKind.NEG):
+        if vt == "float" and op in (UnaryOpKind.POS, UnaryOpKind.NEG):
             return AllocKind.FLOAT
         return None
 
@@ -778,6 +1050,7 @@ class _ControlAndOpsTranslationMixin:
         op_kind: Union[BinaryOpKind, CompareOpKind],
         *,
         site_token: Optional[str] = None,
+        site_stmt: Optional[object] = None,
     ) -> List[Constraint]:
         constraints: List[Constraint] = []
         op_name = BINOP_TABLE.get(op_kind)
@@ -786,8 +1059,13 @@ class _ControlAndOpsTranslationMixin:
 
         token = site_token if site_token is not None else stable_token(left_var)
         method_var = self._make_variable(f"$optional_callee@binop:{op_name}@{token}")
+        stmt = (
+            SourceSpan.from_node(site_stmt, label=f"{op_name}(_right)")
+            if site_stmt is not None
+            else SourceSpan(label=f"{op_name}(_right)")
+        )
         call_site = CallSite(
-            statement=SourceSpan(label=f"{op_name}(_right)"),
+            statement=stmt,
             scope_name=self._get_current_scope_label(),
         )
         constraints.extend(
@@ -812,8 +1090,13 @@ class _ControlAndOpsTranslationMixin:
         if rop_name is not None:
             rtoken = site_token if site_token is not None else stable_token(right_var)
             rmethod_var = self._make_variable(f"$optional_callee@rbinop:{rop_name}@{rtoken}")
+            rstmt = (
+                SourceSpan.from_node(site_stmt, label=f"{rop_name}(_left)")
+                if site_stmt is not None
+                else SourceSpan(label=f"{rop_name}(_left)")
+            )
             rcall_site = CallSite(
-                statement=SourceSpan(label=f"{rop_name}(_left)"),
+                statement=rstmt,
                 scope_name=self._get_current_scope_label(),
             )
             constraints.extend(
@@ -842,14 +1125,19 @@ class _ControlAndOpsTranslationMixin:
         target_var = self._var_from_reg(instr.target)
         left_var = self._operand_var(instr.left, constraints, instr, "left")
         right_var = self._operand_var(instr.right, constraints, instr, "right")
-        result_kind = self._static_binary_result_kind(instr) or AllocKind.UNKNOWN
-        constraints.append(
-            AllocConstraint(
-                target=target_var,
-                alloc_site=AllocSite.from_ir_node(instr, result_kind),
+        if not self._binary_op_handled_exactly_by_builtins(instr):
+            result_kind = self._static_binary_result_kind(instr) or AllocKind.UNKNOWN
+            constraints.append(
+                AllocConstraint(
+                    target=target_var,
+                    alloc_site=AllocSite.from_ir_node(instr, result_kind),
+                )
+            )
+        constraints.extend(
+            self._emit_binary_dunder_pair(
+                left_var, right_var, target_var, instr.op, site_stmt=instr
             )
         )
-        constraints.extend(self._emit_binary_dunder_pair(left_var, right_var, target_var, instr.op))
         return constraints
 
     def _translate_compare_op_instr(self, instr: CompareOp) -> List[Constraint]:
@@ -992,7 +1280,10 @@ class _ControlAndOpsTranslationMixin:
             scope_name=self._get_current_scope_label(),
         )
         src_op = raw_operand if raw_operand is not None else const_operand
-        result_kind = self._static_unary_result_kind(src_op, op) or AllocKind.UNKNOWN
+        use_instr = site if isinstance(site, IRInstr) else None
+        result_kind = self._static_unary_result_kind(src_op, op, use_instr=use_instr) or (
+            AllocKind.UNKNOWN
+        )
         constraints.extend(
             [
                 AllocConstraint(

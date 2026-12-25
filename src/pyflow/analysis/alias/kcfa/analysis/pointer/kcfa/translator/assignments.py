@@ -232,72 +232,114 @@ class _AssignmentsTranslationMixin:
             return False
         return all(not b.instrs for b in sub_graph.blocks)
 
-    def _safe_global_defs_in_pure_prefix(
-        self, g, op: Reg, use_instr: Optional[IRInstr]
-    ) -> Optional[List[IRInstr]]:
-        """Allow module-level ``GLOBAL_SLOT`` defs only when no external code can run first."""
-        if use_instr is None or g.lexical.kind != "module" or g.lexical.has_dynamic_exec:
-            return None
-        stack = list(g.subscopes)
-        while stack:
-            sub = stack.pop()
-            if sub.lexical.has_dynamic_exec or op.name in sub.lexical.globals:
-                return None
-            stack.extend(sub.subscopes)
-        entry_blk = next((b for b in g.blocks if b.block_id == g.entry_block), None)
-        if entry_blk is None:
-            return None
-        use_idx = next((idx for idx, ins in enumerate(entry_blk.instrs) if ins is use_instr), None)
-        if use_idx is None:
-            return None
+    def _graph_def_index(self, g):
+        cache = self.__dict__.get("_cur_graph_def_index")
+        if cache is not None and cache[0] is g:
+            return cache[1], cache[2]
+        defs_by_reg: dict[Reg, List[IRInstr]] = {}
         writes_by_name: dict[str, List[IRInstr]] = {}
         for _, ins in g.iter_instrs():
             tgt = getattr(ins, "target", None)
             if isinstance(tgt, Reg):
+                defs_by_reg.setdefault(tgt, []).append(ins)
                 writes_by_name.setdefault(tgt.name, []).append(ins)
-        op_defs = writes_by_name.get(op.name, [])
-        if len(op_defs) != 1 or not any(ins is op_defs[0] for ins in entry_blk.instrs[:use_idx]):
+        self.__dict__["_cur_graph_def_index"] = (g, defs_by_reg, writes_by_name)
+        return defs_by_reg, writes_by_name
+
+    def _graph_pure_prefix_info(self, g):
+        cache = self.__dict__.get("_cur_graph_pure_prefix")
+        if cache is not None and cache[0] is g:
+            return cache[1]
+        info = None
+        if g.lexical.kind == "module" and not g.lexical.has_dynamic_exec:
+            subscope_globals: set[str] = set()
+            has_dyn = False
+            stack = list(g.subscopes)
+            while stack:
+                sub = stack.pop()
+                if sub.lexical.has_dynamic_exec:
+                    has_dyn = True
+                    break
+                subscope_globals.update(sub.lexical.globals)
+                stack.extend(sub.subscopes)
+            if not has_dyn:
+                entry_blk = next((b for b in g.blocks if b.block_id == g.entry_block), None)
+                if entry_blk is not None:
+                    _, writes_by_name = self._graph_def_index(g)
+                    instrs = entry_blk.instrs
+                    entry_idx_by_id = {id(ins): idx for idx, ins in enumerate(instrs)}
+                    pure_class_names: set[str] = set()
+                    first_impure_idx = len(instrs)
+                    for idx, pre in enumerate(instrs):
+                        if isinstance(pre, MakeClass):
+                            tgt = pre.target
+                            if (
+                                isinstance(tgt, Reg)
+                                and tgt.storage is StorageKind.GLOBAL_SLOT
+                                and len(writes_by_name.get(tgt.name, ())) == 1
+                                and self._is_pure_empty_class_graph(
+                                    self._subscope_graphs.get(pre.scope_qualname)
+                                )
+                            ):
+                                pure_class_names.add(tgt.name)
+                                continue
+                            first_impure_idx = idx
+                            break
+                        if isinstance(pre, Call):
+                            if (
+                                not pre.pos_args
+                                and not pre.kw_args
+                                and isinstance(pre.callee, Reg)
+                                and pre.callee.storage is StorageKind.GLOBAL_SLOT
+                                and pre.callee.name in pure_class_names
+                            ):
+                                continue
+                            first_impure_idx = idx
+                            break
+                        if isinstance(pre, AllocSequence):
+                            if any(is_starred for _, is_starred in pre.elements):
+                                first_impure_idx = idx
+                                break
+                            continue
+                        if isinstance(pre, AllocDict):
+                            if any(
+                                ek is None
+                                or not isinstance(ek, ConstOperand)
+                                or not isinstance(ek.value, (str, int, float, bool, type(None)))
+                                for ek, _ in pre.entries
+                            ):
+                                first_impure_idx = idx
+                                break
+                            continue
+                        if isinstance(pre, (AssignConst, AllocSlice, Copy)):
+                            continue
+                        first_impure_idx = idx
+                        break
+                    info = (frozenset(subscope_globals), entry_idx_by_id, first_impure_idx)
+        self.__dict__["_cur_graph_pure_prefix"] = (g, info)
+        return info
+
+    def _safe_global_defs_in_pure_prefix(
+        self, g, op: Reg, use_instr: Optional[IRInstr]
+    ) -> Optional[List[IRInstr]]:
+        """Allow module-level ``GLOBAL_SLOT`` defs only when no external code can run first."""
+        if use_instr is None:
             return None
-        pure_class_names: set[str] = set()
-        for pre in entry_blk.instrs[:use_idx]:
-            if isinstance(pre, MakeClass):
-                tgt = pre.target
-                if (
-                    isinstance(tgt, Reg)
-                    and tgt.storage is StorageKind.GLOBAL_SLOT
-                    and len(writes_by_name.get(tgt.name, ())) == 1
-                    and self._is_pure_empty_class_graph(
-                        self._subscope_graphs.get(pre.scope_qualname)
-                    )
-                ):
-                    pure_class_names.add(tgt.name)
-                    continue
-                return None
-            if isinstance(pre, Call):
-                if (
-                    not pre.pos_args
-                    and not pre.kw_args
-                    and isinstance(pre.callee, Reg)
-                    and pre.callee.storage is StorageKind.GLOBAL_SLOT
-                    and pre.callee.name in pure_class_names
-                ):
-                    continue
-                return None
-            if isinstance(pre, AllocSequence):
-                if any(is_starred for _, is_starred in pre.elements):
-                    return None
-                continue
-            if isinstance(pre, AllocDict):
-                if any(
-                    ek is None
-                    or not isinstance(ek, ConstOperand)
-                    or not isinstance(ek.value, (str, int, float, bool, type(None)))
-                    for ek, _ in pre.entries
-                ):
-                    return None
-                continue
-            if isinstance(pre, (AssignConst, AllocSlice, Copy)):
-                continue
+        info = self._graph_pure_prefix_info(g)
+        if info is None:
+            return None
+        subscope_globals, entry_idx_by_id, first_impure_idx = info
+        if op.name in subscope_globals:
+            return None
+        use_idx = entry_idx_by_id.get(id(use_instr))
+        if use_idx is None or use_idx > first_impure_idx:
+            return None
+        _, writes_by_name = self._graph_def_index(g)
+        op_defs = writes_by_name.get(op.name)
+        if not op_defs or len(op_defs) != 1:
+            return None
+        def_idx = entry_idx_by_id.get(id(op_defs[0]))
+        if def_idx is None or def_idx >= use_idx:
             return None
         return op_defs
 
@@ -308,7 +350,8 @@ class _AssignmentsTranslationMixin:
         if g is None:
             return None
         if op.storage in (StorageKind.LOCAL_SSA, StorageKind.TEMPORARY):
-            return [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == op]
+            defs_by_reg, _ = self._graph_def_index(g)
+            return defs_by_reg.get(op, [])
         if op.storage is StorageKind.GLOBAL_SLOT:
             return self._safe_global_defs_in_pure_prefix(g, op, use_instr)
         return None
@@ -501,56 +544,102 @@ class _AssignmentsTranslationMixin:
         return False, None
 
     def _translate_alloc_dict(self, instr: AllocDict) -> List[Constraint]:
-        constraints: List[Constraint] = []
         target_var = self._var_from_reg(instr.target)
         self._register_local_var(target_var)
-        has_dict_merge = any(k is None for k, _ in instr.entries)
-        safe_dict_merge = has_dict_merge and all(
-            self._is_safe_dict_merge_source(v_op, use_instr=instr)
-            for k_op, v_op in instr.entries
-            if k_op is None
-        )
-        positions_complete = (not has_dict_merge) or safe_dict_merge
+        entries = instr.entries
+        if not entries:
+            self._record_class_member_var(target_var)
+            return [
+                AllocConstraint(
+                    target=target_var,
+                    alloc_site=AllocSite.from_ir_node(
+                        instr,
+                        AllocKind.DICT,
+                        positions_complete=True,
+                        literal_keys=(),
+                    ),
+                )
+            ]
+
+        has_dict_merge = False
+        safe_dict_merge = True
+        all_str_keys = True
+        need_tok = False
         lit_keys_list: List[str] = []
-        all_str_keys = not has_dict_merge
-        for k_op, _ in instr.entries:
+        scope_const_values = self._scope_const_values
+        const_operand_cls = ConstOperand
+        reg_cls = Reg
+        index_sensitive = self.config.index_sensitive
+
+        for k_op, v_op in entries:
+            if not need_tok and isinstance(v_op, const_operand_cls):
+                need_tok = True
             if k_op is None:
+                has_dict_merge = True
                 all_str_keys = False
-                break
-            has_const, const_val = self._resolve_const_operand(k_op)
-            if not has_const or not isinstance(const_val, str):
-                all_str_keys = False
-                break
-            lit_keys_list.append(const_val)
+                need_tok = True
+                if safe_dict_merge and not self._is_safe_dict_merge_source(v_op, use_instr=instr):
+                    safe_dict_merge = False
+                continue
+            if isinstance(k_op, const_operand_cls):
+                if index_sensitive:
+                    need_tok = True
+                if all_str_keys:
+                    const_val = k_op.value
+                    if isinstance(const_val, str):
+                        lit_keys_list.append(const_val)
+                    else:
+                        all_str_keys = False
+            elif all_str_keys:
+                if isinstance(k_op, reg_cls) and k_op in scope_const_values:
+                    const_val = scope_const_values[k_op]
+                    if isinstance(const_val, str):
+                        lit_keys_list.append(const_val)
+                    else:
+                        all_str_keys = False
+                else:
+                    all_str_keys = False
+
+        positions_complete = (not has_dict_merge) or safe_dict_merge
         alloc_site = AllocSite.from_ir_node(
             instr,
             AllocKind.DICT,
             positions_complete=positions_complete,
             literal_keys=tuple(lit_keys_list) if all_str_keys else None,
         )
-        constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
-        tok_base = stable_token(instr)
-        for i, (k_op, v_op) in enumerate(instr.entries):
+        constraints: List[Constraint] = [AllocConstraint(target=target_var, alloc_site=alloc_site)]
+        tok_base = stable_token(instr) if need_tok else ""
+        instr_span = alloc_site.span
+        elem_field = elem()
+        dict_keys_field = dict_keys()
+        append = constraints.append
+        extend = constraints.extend
+        make_variable = self._make_variable
+        operand_var = self._operand_var
+        alloc_constant = AllocSite.constant
+        key_fn = key
+
+        for i, (k_op, v_op) in enumerate(entries):
             if k_op is None:
-                source_var = self._operand_var(v_op, constraints, instr, f"dmerge{i}")
+                source_var = operand_var(v_op, constraints, instr, f"dmerge{i}")
                 tok = f"{tok_base}_{i}"
-                keys_var = self._make_variable(f"$dict_merge_keys@{tok}")
-                upd_fn = self._make_variable(f"$optional_callee@dict_merge_upd@{tok}")
+                keys_var = make_variable(f"$dict_merge_keys@{tok}")
+                upd_fn = make_variable(f"$optional_callee@dict_merge_upd@{tok}")
                 merge_site = CallSite(
                     statement=instr, scope_name=self._get_current_scope_label(), index=i
                 )
                 if not safe_dict_merge:
-                    elem_var = self._make_variable(f"$dict_merge_elem@{tok}")
-                    constraints.extend(
-                        [
-                            LoadConstraint(base=source_var, field=elem(), target=elem_var),
-                            StoreConstraint(base=target_var, field=elem(), source=elem_var),
-                        ]
+                    elem_var = make_variable(f"$dict_merge_elem@{tok}")
+                    extend(
+                        (
+                            LoadConstraint(base=source_var, field=elem_field, target=elem_var),
+                            StoreConstraint(base=target_var, field=elem_field, source=elem_var),
+                        )
                     )
-                constraints.extend(
-                    [
-                        LoadConstraint(base=source_var, field=dict_keys(), target=keys_var),
-                        StoreConstraint(base=target_var, field=dict_keys(), source=keys_var),
+                extend(
+                    (
+                        LoadConstraint(base=source_var, field=dict_keys_field, target=keys_var),
+                        StoreConstraint(base=target_var, field=dict_keys_field, source=keys_var),
                         AttrReadConstraint(
                             base=target_var, attr="update", target=upd_fn, call_site=merge_site
                         ),
@@ -561,33 +650,39 @@ class _AssignmentsTranslationMixin:
                             target=None,
                             call_site=merge_site,
                         ),
-                    ]
+                    )
                 )
                 continue
 
-            val_var = self._operand_var(v_op, constraints, instr, f"dval{i}")
-            if self.config.index_sensitive:
-                if isinstance(k_op, ConstOperand):
-                    constraints.append(
-                        StoreConstraint(base=target_var, field=key(k_op.value), source=val_var)
+            if isinstance(v_op, const_operand_cls):
+                val_name = f"$const_{tok_base}_dval{i}"
+                val_var = make_variable(val_name)
+                append(
+                    AllocConstraint(
+                        target=val_var,
+                        alloc_site=alloc_constant(v_op.value, token=val_name, span=instr_span),
+                    )
+                )
+            else:
+                val_var = operand_var(v_op, constraints, instr, f"dval{i}")
+            if index_sensitive:
+                if isinstance(k_op, const_operand_cls):
+                    append(
+                        StoreConstraint(base=target_var, field=key_fn(k_op.value), source=val_var)
                     )
                     key_name = f"$dict_key_{tok_base}_{i}"
-                    key_var = self._make_variable(key_name)
-                    constraints.append(
+                    key_var = make_variable(key_name)
+                    append(
                         AllocConstraint(
                             target=key_var,
-                            alloc_site=AllocSite.constant(k_op.value, token=key_name, site=instr),
+                            alloc_site=alloc_constant(k_op.value, token=key_name, span=instr_span),
                         )
                     )
-                    constraints.append(
-                        StoreConstraint(base=target_var, field=dict_keys(), source=key_var)
-                    )
+                    append(StoreConstraint(base=target_var, field=dict_keys_field, source=key_var))
                 else:
-                    key_var = self._operand_var(k_op, constraints, instr, f"dkey{i}")
-                    constraints.append(
-                        StoreSubscrConstraint(base=target_var, index=key_var, source=val_var)
-                    )
-            constraints.append(StoreConstraint(base=target_var, field=elem(), source=val_var))
+                    key_var = operand_var(k_op, constraints, instr, f"dkey{i}")
+                    append(StoreSubscrConstraint(base=target_var, index=key_var, source=val_var))
+            append(StoreConstraint(base=target_var, field=elem_field, source=val_var))
 
         self._record_class_member_var(target_var)
         return constraints
