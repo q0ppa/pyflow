@@ -206,41 +206,127 @@ class _FinallyFrame:
     loc_node: ast.AST
 
 
+_IMMUTABLE_LEAF_TYPES = frozenset(
+    {ConstOperand, SourceSpan, str, int, float, bool, bytes, type(None)}
+)
+_PUBLISH_TRIGGER_TYPES = frozenset(
+    {
+        Call,
+        MakeClass,
+        ImportModule,
+        LoadAttr,
+        StoreAttr,
+        LoadSubscr,
+        StoreSubscr,
+        DeleteAttr,
+        DeleteSubscr,
+        BinaryOp,
+        CompareOp,
+        UnaryOp,
+        Yield,
+        Await,
+    }
+)
+_EXIT_TERM_TYPES = frozenset({Return, Exit})
+_FIELDS_NO_SPAN_CACHE: Dict[type, Tuple[str, ...]] = {}
+_FIELDS_READ_REGS_CACHE: Dict[type, Tuple[str, ...]] = {}
+
+
+def _get_fields_no_span(cls: type) -> Tuple[str, ...]:
+    cached = _FIELDS_NO_SPAN_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    names = tuple(f.name for f in fields(cls) if f.name != "span")
+    _FIELDS_NO_SPAN_CACHE[cls] = names
+    return names
+
+
+def _get_fields_read_regs(cls: type) -> Tuple[str, ...]:
+    cached = _FIELDS_READ_REGS_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    names = tuple(f.name for f in fields(cls) if f.name != "target" and f.name != "span")
+    _FIELDS_READ_REGS_CACHE[cls] = names
+    return names
+
+
+def _reuse_short_label(
+    node: ast.expr, cached_labels: Tuple[str, ...], idx: int, *, max_len: int = 120
+) -> str:
+    if type(node) is ast.Name:
+        raw = node.id
+        return raw if len(raw) <= max_len else raw[: max_len - 3] + "..."
+    if idx < len(cached_labels) and type(node) is not ast.Constant:
+        raw = cached_labels[idx]
+        if raw and "\n" not in raw and "\r" not in raw and len(raw) <= max_len:
+            return raw
+    return _short_ast_label(node, max_len=max_len)
+
+
 def _replace_operands_in_value(value: Any, alias_map: Dict[Reg, Operand]) -> Any:
     """Resolve trivial-Phi aliases inside immutable canonical IR nodes."""
     if not alias_map:
         return value
-    if isinstance(value, Reg):
-        cur: Operand = value
-        seen: Set[Reg] = set()
-        while isinstance(cur, Reg) and cur in alias_map and cur not in seen:
-            seen.add(cur)
-            cur = alias_map[cur]
-        return cur
-    if isinstance(value, (ConstOperand, SourceSpan, str, int, float, bool, bytes)) or value is None:
+    val_type = type(value)
+    if val_type in _IMMUTABLE_LEAF_TYPES:
         return value
-    if isinstance(value, tuple):
-        return tuple(_replace_operands_in_value(item, alias_map) for item in value)
-    if isinstance(value, frozenset):
-        return frozenset(_replace_operands_in_value(item, alias_map) for item in value)
-    if isinstance(value, Copy):
+    if val_type is Reg:
+        nxt = alias_map.get(value)
+        if nxt is None:
+            return value
+        if type(nxt) is not Reg or nxt not in alias_map:
+            return nxt
+        cur: Operand = nxt
+        seen: Set[Reg] = {value}
+        while type(cur) is Reg and cur not in seen:
+            seen.add(cur)
+            nxt2 = alias_map.get(cur)
+            if nxt2 is None:
+                return cur
+            cur = nxt2
+        return cur
+    if val_type is tuple:
+        if not value:
+            return value
+        new_items: Optional[List[Any]] = None
+        for idx, item in enumerate(value):
+            new_item = _replace_operands_in_value(item, alias_map)
+            if new_item is not item:
+                if new_items is None:
+                    new_items = list(value[:idx])
+                new_items.append(new_item)
+            elif new_items is not None:
+                new_items.append(item)
+        return tuple(new_items) if new_items is not None else value
+    if val_type is frozenset:
+        if not value:
+            return value
+        changed = False
+        out = []
+        for item in value:
+            new_item = _replace_operands_in_value(item, alias_map)
+            if new_item is not item:
+                changed = True
+            out.append(new_item)
+        return frozenset(out) if changed else value
+    if val_type is Copy:
         new_src = _replace_operands_in_value(value.src, alias_map)
-        if isinstance(new_src, ConstOperand):
+        if type(new_src) is ConstOperand:
             return AssignConst(target=value.target, value=new_src, span=value.span)
         return (
             Copy(target=value.target, src=new_src, span=value.span)
             if new_src is not value.src
             else value
         )
-    if isinstance(value, GuardNarrow):
+    if val_type is GuardNarrow:
         new_src = _replace_operands_in_value(value.src, alias_map)
-        if isinstance(new_src, ConstOperand):
+        if type(new_src) is ConstOperand:
             return AssignConst(target=value.target, value=new_src, span=value.span)
         new_guard = _replace_operands_in_value(value.guard, alias_map)
         if new_src is not value.src or new_guard is not value.guard:
             return GuardNarrow(target=value.target, src=new_src, guard=new_guard, span=value.span)
         return value
-    if isinstance(value, Branch):
+    if val_type is Branch:
         new_cond = _replace_operands_in_value(value.cond, alias_map)
         new_tg = tuple(
             g
@@ -259,15 +345,15 @@ def _replace_operands_in_value(value: Any, alias_map: Dict[Reg, Operand]) -> Any
             false_guards=new_fg,
         )
     if hasattr(value, "__dataclass_fields__"):
-        updates = {}
-        changed = False
-        for f in fields(value):
-            old_val = getattr(value, f.name)
+        updates = None
+        for fname in _get_fields_no_span(val_type):
+            old_val = getattr(value, fname)
             new_val = _replace_operands_in_value(old_val, alias_map)
             if new_val is not old_val:
-                updates[f.name] = new_val
-                changed = True
-        return replace(value, **updates) if changed else value
+                if updates is None:
+                    updates = {}
+                updates[fname] = new_val
+        return replace(value, **updates) if updates is not None else value
     return value
 
 
@@ -286,6 +372,7 @@ class _ScopeLowerer:
         comp_cell_names: Optional[Set[str]] = None,
         token: str = "",
         deferred_callbacks: Optional[Dict[str, Callable[[], IRScopeGraph]]] = None,
+        declared_headers: Optional[Dict[str, "DeclaredScopeHeader"]] = None,
     ) -> None:
         self.bound = bound
         self.filename = filename
@@ -298,6 +385,7 @@ class _ScopeLowerer:
         )
         self._comp_cell_names: Set[str] = comp_cell_names if comp_cell_names is not None else set()
         self._deferred_callbacks = deferred_callbacks
+        self._declared_headers = declared_headers
 
         self._blocks: Dict[BlockId, _MutableBlock] = {}
         self._next_block_id = 0
@@ -311,6 +399,14 @@ class _ScopeLowerer:
 
         self._ssa_eligible: Set[str] = self._compute_ssa_eligible()
         self._user_written_module_vars: Set[str] = set()
+        self._is_publish_module: bool = bound.kind == "module" and bool(bound.subscope_read_globals)
+        self._publish_eligible: Set[str] = (
+            (bound.subscope_read_globals & self._ssa_eligible) if self._is_publish_module else set()
+        )
+        self._publish_candidates_set: Set[str] = set()
+        self._publish_candidates_sorted: List[str] = []
+        self._last_publish_blk_id: BlockId = -1
+        self._dirty_publish_vars: Set[str] = set()
         self._last_published_global: Dict[Tuple[BlockId, str], Operand] = {}
         self._const_tuple_elements: Dict[Reg, Tuple[Reg, ...]] = {}
         self._loop_stack: List[_LoopFrame] = []
@@ -324,6 +420,13 @@ class _ScopeLowerer:
         self._cur_blk = entry
         if self.bound.kind == "function":
             self._init_function_params()
+
+    def _lexical_info(self, bound: BoundScope) -> ScopeLexicalInfo:
+        if self._declared_headers is not None:
+            hdr = self._declared_headers.get(bound.qualname)
+            if hdr is not None:
+                return hdr.lexical
+        return bound.to_lexical_info()
 
     def _spawn_child(
         self,
@@ -341,12 +444,40 @@ class _ScopeLowerer:
             comp_cell_names=self._comp_cell_names,
             token=self.token,
             deferred_callbacks=self._deferred_callbacks,
+            declared_headers=self._declared_headers,
         )
 
     def _span(self, node: Optional[ast.AST]) -> SourceSpan:
         if node is None:
             return self.bound.span
-        return SourceSpan.from_node(node, filename=self.filename, qualname=self.bound.qualname)
+        lineno = getattr(node, "lineno", 0)
+        if lineno is None:
+            lineno = 0
+        elif type(lineno) is not int:
+            lineno = int(lineno)
+        col_offset = getattr(node, "col_offset", 0)
+        if col_offset is None:
+            col_offset = 0
+        elif type(col_offset) is not int:
+            col_offset = int(col_offset)
+        end_lineno = getattr(node, "end_lineno", lineno)
+        if not end_lineno:
+            end_lineno = lineno
+        elif type(end_lineno) is not int:
+            end_lineno = int(end_lineno)
+        end_col_offset = getattr(node, "end_col_offset", col_offset)
+        if not end_col_offset:
+            end_col_offset = col_offset
+        elif type(end_col_offset) is not int:
+            end_col_offset = int(end_col_offset)
+        return SourceSpan(
+            filename=self.filename,
+            lineno=lineno,
+            col_offset=col_offset,
+            end_lineno=end_lineno,
+            end_col_offset=end_col_offset,
+            qualname=self.bound.qualname,
+        )
 
     def _compute_ssa_eligible(self) -> Set[str]:
         if not self.flow_sensitive_ssa or self.bound.has_dynamic_exec:
@@ -354,17 +485,27 @@ class _ScopeLowerer:
         if self.bound.kind == "class":
             return set()
         if self.bound.kind == "module":
+            hdr = (
+                self._declared_headers.get(self.bound.qualname)
+                if self._declared_headers is not None
+                else None
+            )
+            swg = (
+                hdr.lexical.single_write_globals
+                if hdr is not None
+                else self.bound.single_write_globals()
+            )
             return (
                 set(self.bound.locals)
-                - set(self.bound.globals)
-                - set(self.bound.subscope_mutated_globals)
-                - set(self.bound.single_write_globals())
+                - self.bound.globals
+                - self.bound.subscope_mutated_globals
+                - swg
             )
         excluded = (
             set(self.bound.globals)
-            | set(self.bound.nonlocals)
-            | set(self.bound.cell_vars)
-            | set(self.bound.free_vars)
+            | self.bound.nonlocals
+            | self.bound.cell_vars
+            | self.bound.free_vars
         )
         eligible = (set(self.bound.locals) | set(self.bound.arg_names)) - excluded
         return eligible
@@ -440,28 +581,9 @@ class _ScopeLowerer:
 
     def _emit(self, instr: IRInstr, *, may_raise: bool = False) -> None:
         if (
-            self.bound.kind == "module"
-            and self.bound.subscope_read_globals
-            and self._user_written_module_vars
-            and isinstance(
-                instr,
-                (
-                    Call,
-                    MakeClass,
-                    ImportModule,
-                    LoadAttr,
-                    StoreAttr,
-                    LoadSubscr,
-                    StoreSubscr,
-                    DeleteAttr,
-                    DeleteSubscr,
-                    BinaryOp,
-                    CompareOp,
-                    UnaryOp,
-                    Yield,
-                    Await,
-                ),
-            )
+            self._is_publish_module
+            and self._publish_candidates_sorted
+            and type(instr) in _PUBLISH_TRIGGER_TYPES
         ):
             self._publish_module_globals_if_needed(instr.span)
         blk = self._ensure_open_block()
@@ -469,28 +591,52 @@ class _ScopeLowerer:
         if may_raise and self._try_stack:
             blk.may_have_raised = True
 
+    def _register_user_module_write(self, name: str) -> None:
+        self._user_written_module_vars.add(name)
+        if (
+            self._is_publish_module
+            and name in self._publish_eligible
+            and name not in self._publish_candidates_set
+        ):
+            self._publish_candidates_set.add(name)
+            self._publish_candidates_sorted.append(name)
+            if len(self._publish_candidates_sorted) > 1:
+                self._publish_candidates_sorted.sort()
+            self._dirty_publish_vars.add(name)
+
     def _publish_module_globals_if_needed(self, span: SourceSpan) -> None:
-        candidates = (
-            self.bound.subscope_read_globals & self._user_written_module_vars & self._ssa_eligible
-        )
+        candidates = self._publish_candidates_sorted
         if not candidates:
             return
         blk_id = self._cur_blk.block_id
-        for name in sorted(candidates):
+        if blk_id != self._last_publish_blk_id:
+            names_to_check: Sequence[str] = tuple(candidates)
+            self._dirty_publish_vars.clear()
+            self._last_publish_blk_id = blk_id
+        elif self._dirty_publish_vars:
+            if len(self._dirty_publish_vars) == 1:
+                names_to_check = tuple(self._dirty_publish_vars)
+            else:
+                names_to_check = sorted(self._dirty_publish_vars)
+            self._dirty_publish_vars.clear()
+        else:
+            return
+        last_pub = self._last_published_global
+        global_storage = StorageKind.GLOBAL_SLOT
+        for name in names_to_check:
             cur_val = self._read_var(name, blk_id)
             key = (blk_id, name)
-            if self._last_published_global.get(key) == cur_val:
+            if last_pub.get(key) == cur_val:
                 continue
-            self._last_published_global[key] = cur_val
-            global_reg = Reg(name, version=None, storage=StorageKind.GLOBAL_SLOT)
+            last_pub[key] = cur_val
+            global_reg = Reg(name, version=None, storage=global_storage)
             self._emit_assign(global_reg, cur_val, span)
 
     def _terminate(self, term: Terminator) -> _MutableBlock:
         if (
-            self.bound.kind == "module"
-            and self.bound.subscope_read_globals
-            and self._user_written_module_vars
-            and isinstance(term, (Branch, Raise))
+            self._is_publish_module
+            and self._publish_candidates_sorted
+            and (type(term) is Branch or type(term) is Raise)
         ):
             self._publish_module_globals_if_needed(term.span)
         blk = self._ensure_open_block()
@@ -515,26 +661,47 @@ class _ScopeLowerer:
 
     def _write_var_at(self, name: str, blk_id: BlockId, operand: Operand) -> None:
         self._current_def[name][blk_id] = operand
+        if self._is_publish_module and name in self._publish_eligible:
+            self._dirty_publish_vars.add(name)
 
     def _resolve_phi_alias(self, op: Operand) -> Operand:
-        cur = op
-        seen: Set[Reg] = set()
-        while isinstance(cur, Reg) and cur in self._phi_aliases and cur not in seen:
+        aliases = self._phi_aliases
+        if not aliases or type(op) is not Reg:
+            return op
+        nxt = aliases.get(op)
+        if nxt is None:
+            return op
+        if type(nxt) is not Reg or nxt not in aliases:
+            return nxt
+        cur: Operand = nxt
+        seen: Set[Reg] = {op}
+        while type(cur) is Reg and cur not in seen:
             seen.add(cur)
-            cur = self._phi_aliases[cur]
+            nxt2 = aliases.get(cur)
+            if nxt2 is None:
+                return cur
+            cur = nxt2
         return cur
 
     def _try_remove_trivial_phi(self, phi: _MutablePhi) -> Operand:
         same: Optional[Operand] = None
+        aliases = self._phi_aliases
+        phi_target = phi.target
         for _, op in phi.incoming:
-            resolved = self._resolve_phi_alias(op)
-            if resolved == phi.target or resolved == same:
+            resolved = (
+                self._resolve_phi_alias(op)
+                if (aliases and type(op) is Reg and op in aliases)
+                else op
+            )
+            if resolved == phi_target or resolved == same:
                 continue
             if same is not None:
-                return phi.target
+                return phi_target
             same = resolved
         replacement: Operand = same if same is not None else self._entry_reg(phi.var_name)
-        self._phi_aliases[phi.target] = replacement
+        aliases[phi_target] = replacement
+        if self._is_publish_module:
+            self._last_publish_blk_id = -1
         return replacement
 
     def _drive_read_work(
@@ -543,98 +710,136 @@ class _ScopeLowerer:
         initial_stack: List[Tuple[BlockId, int, object]],
     ) -> None:
         stack: List[Tuple[BlockId, int, object]] = initial_stack
+        blocks = self._blocks
+        cur_defs = self._current_def[name]
+        aliases = self._phi_aliases
+        entry_reg = self._entry_reg(name)
+        bound_span = self.bound.span
+        incomplete_phis = self._incomplete_phis
+        resolve_alias = self._resolve_phi_alias
+        is_pub_mod = self._is_publish_module and name in self._publish_eligible
+        dirty_pub = self._dirty_publish_vars
+
         while stack:
             cur_id, phase, payload = stack.pop()
             if phase == 1:
                 phi = payload
                 assert isinstance(phi, _MutablePhi)
-                blk = self._blocks[cur_id]
-                for pred_id in list(blk.preds):
-                    pred_op = self._current_def[name].get(pred_id)
+                blk = blocks[cur_id]
+                incoming = phi.incoming
+                for pred_id in blk.preds:
+                    pred_op = cur_defs.get(pred_id)
                     if pred_op is None:
-                        pred_op = self._entry_reg(name)
-                    else:
-                        pred_op = self._resolve_phi_alias(pred_op)
-                    phi.incoming.append((pred_id, pred_op))
+                        pred_op = entry_reg
+                    elif aliases and type(pred_op) is Reg and pred_op in aliases:
+                        pred_op = resolve_alias(pred_op)
+                    incoming.append((pred_id, pred_op))
                 self._try_remove_trivial_phi(phi)
                 continue
             if phase == 2:
                 probe, chain = payload  # type: ignore[misc]
-                resolved_op = self._resolve_phi_alias(
-                    self._current_def[name].get(probe, self._entry_reg(name))
-                )
+                resolved_op = cur_defs.get(probe, entry_reg)
+                if aliases and type(resolved_op) is Reg and resolved_op in aliases:
+                    resolved_op = resolve_alias(resolved_op)
                 for cid in chain:
-                    self._write_var_at(name, cid, resolved_op)
+                    cur_defs[cid] = resolved_op
+                if is_pub_mod and chain:
+                    dirty_pub.add(name)
                 continue
 
-            cur_def = self._current_def[name].get(cur_id)
-            if cur_def is not None:
+            if cur_id in cur_defs:
                 continue
-            blk = self._blocks[cur_id]
+            blk = blocks[cur_id]
             if not blk.sealed:
-                phi = _MutablePhi(
-                    target=self._fresh_ssa_reg(name), var_name=name, span=self.bound.span
-                )
+                phi = _MutablePhi(target=self._fresh_ssa_reg(name), var_name=name, span=bound_span)
                 blk.phis.append(phi)
-                self._incomplete_phis[cur_id][name] = phi
-                self._write_var_at(name, cur_id, phi.target)
+                incomplete_phis[cur_id][name] = phi
+                cur_defs[cur_id] = phi.target
+                if is_pub_mod:
+                    dirty_pub.add(name)
                 continue
-            if len(blk.preds) == 0:
-                self._write_var_at(name, cur_id, self._entry_reg(name))
+            preds = blk.preds
+            n_preds = len(preds)
+            if n_preds == 0:
+                cur_defs[cur_id] = entry_reg
+                if is_pub_mod:
+                    dirty_pub.add(name)
                 continue
-            if len(blk.preds) == 1:
+            if n_preds == 1:
                 chain: List[BlockId] = []
+                chain_set: Optional[Set[BlockId]] = None
                 probe = cur_id
                 terminal_op: Optional[Operand] = None
                 while True:
-                    existing = self._current_def[name].get(probe)
+                    existing = cur_defs.get(probe)
                     if existing is not None:
-                        terminal_op = self._resolve_phi_alias(existing)
+                        terminal_op = (
+                            resolve_alias(existing)
+                            if (aliases and type(existing) is Reg and existing in aliases)
+                            else existing
+                        )
                         break
-                    pblk = self._blocks[probe]
+                    pblk = blocks[probe]
                     if not pblk.sealed:
                         p = _MutablePhi(
-                            target=self._fresh_ssa_reg(name), var_name=name, span=self.bound.span
+                            target=self._fresh_ssa_reg(name), var_name=name, span=bound_span
                         )
                         pblk.phis.append(p)
-                        self._incomplete_phis[probe][name] = p
-                        self._write_var_at(name, probe, p.target)
+                        incomplete_phis[probe][name] = p
+                        cur_defs[probe] = p.target
+                        if is_pub_mod:
+                            dirty_pub.add(name)
                         terminal_op = p.target
                         break
-                    if len(pblk.preds) == 0:
-                        terminal_op = self._entry_reg(name)
-                        self._write_var_at(name, probe, terminal_op)
+                    ppreds = pblk.preds
+                    n_ppreds = len(ppreds)
+                    if n_ppreds == 0:
+                        terminal_op = entry_reg
+                        cur_defs[probe] = terminal_op
+                        if is_pub_mod:
+                            dirty_pub.add(name)
                         break
-                    if len(pblk.preds) == 1:
-                        pred = pblk.preds[0]
-                        if pred in chain or pred == probe:
-                            terminal_op = self._entry_reg(name)
+                    if n_ppreds == 1:
+                        pred = ppreds[0]
+                        if pred == probe or (
+                            pred in chain_set if chain_set is not None else pred in chain
+                        ):
+                            terminal_op = entry_reg
                             break
                         chain.append(probe)
+                        if chain_set is not None:
+                            chain_set.add(probe)
+                        elif len(chain) == 9:
+                            chain_set = set(chain)
                         probe = pred
                         continue
                     break
                 if terminal_op is not None:
                     for cid in chain:
-                        self._write_var_at(name, cid, terminal_op)
+                        cur_defs[cid] = terminal_op
+                    if is_pub_mod and chain:
+                        dirty_pub.add(name)
                 else:
                     stack.append((cur_id, 2, (probe, chain)))
                     stack.append((probe, 0, None))
                 continue
 
-            phi = _MutablePhi(target=self._fresh_ssa_reg(name), var_name=name, span=self.bound.span)
+            phi = _MutablePhi(target=self._fresh_ssa_reg(name), var_name=name, span=bound_span)
             blk.phis.append(phi)
-            self._write_var_at(name, cur_id, phi.target)
+            cur_defs[cur_id] = phi.target
+            if is_pub_mod:
+                dirty_pub.add(name)
             stack.append((cur_id, 1, phi))
-            for pred_id in reversed(list(blk.preds)):
-                if self._current_def[name].get(pred_id) is None:
+            for pred_id in reversed(preds):
+                if pred_id not in cur_defs:
                     stack.append((pred_id, 0, None))
 
     def _add_phi_operands(self, name: str, phi: _MutablePhi, blk_id: BlockId) -> Operand:
         blk = self._blocks[blk_id]
+        cur_defs = self._current_def[name]
         initial: List[Tuple[BlockId, int, object]] = [(blk_id, 1, phi)]
-        for pred_id in reversed(list(blk.preds)):
-            if self._current_def[name].get(pred_id) is None:
+        for pred_id in reversed(blk.preds):
+            if pred_id not in cur_defs:
                 initial.append((pred_id, 0, None))
         self._drive_read_work(name, initial)
         return self._resolve_phi_alias(phi.target)
@@ -646,17 +851,28 @@ class _ScopeLowerer:
         blk.sealed = True
         inc_map = self._incomplete_phis.pop(blk_id, None)
         if inc_map:
+            if self._is_publish_module:
+                self._last_publish_blk_id = -1
             for name, phi in inc_map.items():
                 self._add_phi_operands(name, phi, blk_id)
 
     def _read_var(self, name: str, blk_id: BlockId) -> Operand:
         if name not in self._ssa_eligible:
             return self._entry_reg(name)
-        cur_def = self._current_def[name].get(blk_id)
-        if cur_def is not None:
-            return self._resolve_phi_alias(cur_def)
+        name_defs = self._current_def.get(name)
+        if name_defs is not None:
+            cur_def = name_defs.get(blk_id)
+            if cur_def is not None:
+                aliases = self._phi_aliases
+                if not aliases or type(cur_def) is not Reg or cur_def not in aliases:
+                    return cur_def
+                return self._resolve_phi_alias(cur_def)
         self._drive_read_work(name, [(blk_id, 0, None)])
-        return self._resolve_phi_alias(self._current_def[name].get(blk_id, self._entry_reg(name)))
+        val = self._current_def[name].get(blk_id, self._entry_reg(name))
+        aliases = self._phi_aliases
+        if not aliases or type(val) is not Reg or val not in aliases:
+            return val
+        return self._resolve_phi_alias(val)
 
     def _resolve_var_name(self, raw_name: str, *, allow_comp_alias: bool = True) -> str:
         if allow_comp_alias and raw_name in self._comp_var_map:
@@ -687,7 +903,7 @@ class _ScopeLowerer:
         if name.startswith("$"):
             return
         if self.bound.kind == "module" and name in self.bound.locals:
-            self._user_written_module_vars.add(name)
+            self._register_user_module_write(name)
         if name in self._ssa_eligible:
             self._write_var_at(name, self._cur_blk.block_id, reg)
 
@@ -706,7 +922,7 @@ class _ScopeLowerer:
             return reg
         self._split_if_try_raised_before_store(span)
         if self.bound.kind == "module" and name in self.bound.locals:
-            self._user_written_module_vars.add(name)
+            self._register_user_module_write(name)
         if name in self._ssa_eligible:
             reg = self._fresh_ssa_reg(name)
             self._emit_assign(reg, value, span)
@@ -785,6 +1001,10 @@ class _ScopeLowerer:
         skipped = shadowed_overload_indices(
             stmts, self.bound.typing_module_names, self.bound.typing_overload_names
         )
+        if not skipped:
+            for stmt in stmts:
+                self._lower_stmt(stmt)
+            return
         for idx, stmt in enumerate(stmts):
             if idx in skipped:
                 continue
@@ -2388,26 +2608,56 @@ class _ScopeLowerer:
         args_node: Optional[ast.arguments],
         defaults_out: List[Operand],
         kw_defaults_out: List[Tuple[str, Operand]],
+        param_annotation_texts: Optional[Dict[str, str]] = None,
     ) -> Tuple[ParamSpec, ...]:
         if args_node is None:
             return ()
         specs: List[ParamSpec] = []
-        pos_total = len(args_node.posonlyargs) + len(args_node.args)
-        pos_defaults = [None] * (pos_total - len(args_node.defaults)) + list(args_node.defaults)
-        combined_pos = [(a, "posonly") for a in args_node.posonlyargs] + [
-            (a, "pos_or_kw") for a in args_node.args
-        ]
-        for (arg, kind), d_expr in zip(combined_pos, pos_defaults):
-            d_op = self._eval_expr(d_expr) if d_expr is not None else None
-            ann_expr = getattr(arg, "annotation", None)
+        posonly = args_node.posonlyargs
+        posargs = args_node.args
+        defaults = args_node.defaults
+        n_posonly = len(posonly)
+        pos_total = n_posonly + len(posargs)
+        default_start = pos_total - len(defaults)
+        has_ann_cache = param_annotation_texts is not None
+
+        for idx, arg in enumerate(posonly):
+            d_op = self._eval_expr(defaults[idx - default_start]) if idx >= default_start else None
+            ann_expr = arg.annotation
             ann_op = self._eval_expr(ann_expr) if ann_expr is not None else None
-            ann_text = safe_unparse(ann_expr)
+            ann_text = (
+                param_annotation_texts.get(arg.arg)
+                if has_ann_cache and ann_expr is not None
+                else safe_unparse(ann_expr)
+            )
             if d_op is not None:
                 defaults_out.append(d_op)
             specs.append(
                 ParamSpec(
                     name=arg.arg,
-                    kind=kind,  # type: ignore[arg-type]
+                    kind="posonly",
+                    has_default=d_op is not None,
+                    default=d_op,
+                    annotation=ann_op,
+                    annotation_text=ann_text,
+                )
+            )
+        for offset, arg in enumerate(posargs):
+            idx = n_posonly + offset
+            d_op = self._eval_expr(defaults[idx - default_start]) if idx >= default_start else None
+            ann_expr = arg.annotation
+            ann_op = self._eval_expr(ann_expr) if ann_expr is not None else None
+            ann_text = (
+                param_annotation_texts.get(arg.arg)
+                if has_ann_cache and ann_expr is not None
+                else safe_unparse(ann_expr)
+            )
+            if d_op is not None:
+                defaults_out.append(d_op)
+            specs.append(
+                ParamSpec(
+                    name=arg.arg,
+                    kind="pos_or_kw",
                     has_default=d_op is not None,
                     default=d_op,
                     annotation=ann_op,
@@ -2416,19 +2666,23 @@ class _ScopeLowerer:
             )
         if args_node.vararg is not None:
             va = args_node.vararg
-            va_ann = getattr(va, "annotation", None)
+            va_ann = va.annotation
             ann_op = self._eval_expr(va_ann) if va_ann is not None else None
             specs.append(
                 ParamSpec(
                     name=va.arg,
                     kind="vararg",
                     annotation=ann_op,
-                    annotation_text=safe_unparse(va_ann),
+                    annotation_text=(
+                        param_annotation_texts.get(va.arg)
+                        if has_ann_cache and va_ann is not None
+                        else safe_unparse(va_ann)
+                    ),
                 )
             )
         for arg, kw_d in zip(args_node.kwonlyargs, args_node.kw_defaults):
             d_op = self._eval_expr(kw_d) if kw_d is not None else None
-            ann_expr = getattr(arg, "annotation", None)
+            ann_expr = arg.annotation
             ann_op = self._eval_expr(ann_expr) if ann_expr is not None else None
             if d_op is not None:
                 kw_defaults_out.append((arg.arg, d_op))
@@ -2439,19 +2693,27 @@ class _ScopeLowerer:
                     has_default=d_op is not None,
                     default=d_op,
                     annotation=ann_op,
-                    annotation_text=safe_unparse(ann_expr),
+                    annotation_text=(
+                        param_annotation_texts.get(arg.arg)
+                        if has_ann_cache and ann_expr is not None
+                        else safe_unparse(ann_expr)
+                    ),
                 )
             )
         if args_node.kwarg is not None:
             kwa = args_node.kwarg
-            kwa_ann = getattr(kwa, "annotation", None)
+            kwa_ann = kwa.annotation
             ann_op = self._eval_expr(kwa_ann) if kwa_ann is not None else None
             specs.append(
                 ParamSpec(
                     name=kwa.arg,
                     kind="varkw",
                     annotation=ann_op,
-                    annotation_text=safe_unparse(kwa_ann),
+                    annotation_text=(
+                        param_annotation_texts.get(kwa.arg)
+                        if has_ann_cache and kwa_ann is not None
+                        else safe_unparse(kwa_ann)
+                    ),
                 )
             )
         return tuple(specs)
@@ -2467,26 +2729,37 @@ class _ScopeLowerer:
     def _lower_func_def(self, stmt: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
         span = self._span(stmt)
         child_bound = self.node_map[id(stmt)]
-        has_non_desc = any(not self._is_descriptor_decorator(d) for d in stmt.decorator_list)
-        decs = tuple(
-            self._eval_expr(d)
-            for d in stmt.decorator_list
-            if has_non_desc or not self._is_descriptor_decorator(d)
-        )
+        dec_list = stmt.decorator_list
+        if dec_list:
+            has_non_desc = any(not self._is_descriptor_decorator(d) for d in dec_list)
+            decs = tuple(
+                self._eval_expr(d)
+                for d in dec_list
+                if has_non_desc or not self._is_descriptor_decorator(d)
+            )
+            cached_dec_labels = child_bound.decorator_labels
+            decorator_labels = tuple(
+                _reuse_short_label(d, cached_dec_labels, i) for i, d in enumerate(dec_list)
+            )
+        else:
+            decs = ()
+            decorator_labels = ()
         tp_regs, tp_specs = self._lower_type_params(getattr(stmt, "type_params", ()) or (), span)
 
         defaults: List[Operand] = []
         kw_defaults: List[Tuple[str, Operand]] = []
-        param_specs = self._lower_arguments_meta(stmt.args, defaults, kw_defaults)
+        param_specs = self._lower_arguments_meta(
+            stmt.args, defaults, kw_defaults, child_bound.param_annotation_texts
+        )
         ret_ann = self._eval_expr(stmt.returns) if stmt.returns is not None else None
 
         func_meta = FuncMetadata(
             params=param_specs,
             type_params=tp_specs,
             return_annotation=ret_ann,
-            return_annotation_text=safe_unparse(stmt.returns),
+            return_annotation_text=child_bound.return_annotation_text,
             decorators=decs,
-            decorator_labels=tuple(_short_ast_label(d) for d in stmt.decorator_list),
+            decorator_labels=decorator_labels,
             is_async=child_bound.is_async,
             is_generator=child_bound.is_generator,
             is_lambda=child_bound.is_lambda,
@@ -2497,7 +2770,7 @@ class _ScopeLowerer:
             is_property_setter=child_bound.is_property_setter,
             is_property_deleter=child_bound.is_property_deleter,
             is_overload=child_bound.is_overload,
-            is_stub_body=is_stub_body_stmts(stmt.body),
+            is_stub_body=child_bound.is_stub_body,
         )
         if self._deferred_callbacks is not None:
             comp_snapshot = dict(self._comp_var_map)
@@ -2514,7 +2787,7 @@ class _ScopeLowerer:
 
             self._deferred_callbacks[child_bound.qualname] = _materialize_func
             sub_graph = IRScopeGraph(
-                lexical=child_bound.to_lexical_info(),
+                lexical=self._lexical_info(child_bound),
                 blocks=(),
                 func_meta=func_meta,
                 deferred=True,
@@ -3049,7 +3322,7 @@ class _ScopeLowerer:
 
             self._deferred_callbacks[child_bound.qualname] = _materialize_lambda
             sub_graph = IRScopeGraph(
-                lexical=child_bound.to_lexical_info(),
+                lexical=self._lexical_info(child_bound),
                 blocks=(),
                 func_meta=func_meta,
                 deferred=True,
@@ -3216,12 +3489,21 @@ class _ScopeLowerer:
                 if idx > 0:
                     check_roots.append(gen.iter)
                 check_roots.extend(gen.ifs)
-            for root in check_roots:
-                for node in ast.walk(root):
-                    if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
-                        for sub in ast.walk(node):
-                            if isinstance(sub, ast.Name) and sub.id in target_set:
-                                captured_comp_targets.add(sub.id)
+            walk_stack: List[Tuple[ast.AST, bool]] = [(r, False) for r in check_roots]
+            while walk_stack:
+                cur, in_closure = walk_stack.pop()
+                cur_type = type(cur)
+                if cur_type is ast.Name:
+                    if in_closure and cur.id in target_set:
+                        captured_comp_targets.add(cur.id)
+                    continue
+                if cur_type is ast.Constant:
+                    continue
+                next_in_closure = (
+                    in_closure or cur_type is ast.Lambda or cur_type is ast.GeneratorExp
+                )
+                for child_node in ast.iter_child_nodes(cur):
+                    walk_stack.append((child_node, next_in_closure))
         for name in comp_targets:
             alias = f"__pyflow_comp_{comp_id}_{name}"
             self._comp_var_map[name] = alias
@@ -3318,7 +3600,7 @@ class _ScopeLowerer:
 
             self._deferred_callbacks[child_bound.qualname] = _materialize_genexpr
             sub_graph = IRScopeGraph(
-                lexical=child_bound.to_lexical_info(),
+                lexical=self._lexical_info(child_bound),
                 blocks=(),
                 func_meta=func_meta,
                 deferred=True,
@@ -3447,13 +3729,14 @@ class _ScopeLowerer:
                         )
                         changed = True
 
+        aliases = self._phi_aliases
         frozen_blocks: List[BasicBlock] = []
         for bid in sorted(reachable):
             blk = self._blocks[bid]
             valid_preds = preds[bid]
             final_instrs: List[IRInstr] = []
             for phi in blk.phis:
-                if phi.target in self._phi_aliases:
+                if phi.target in aliases:
                     continue
                 seen_preds: Set[BlockId] = set()
                 dedup_incoming: List[Tuple[BlockId, Operand]] = []
@@ -3461,7 +3744,7 @@ class _ScopeLowerer:
                     if pid in valid_preds and pid not in seen_preds:
                         seen_preds.add(pid)
                         dedup_incoming.append(
-                            (pid, _replace_operands_in_value(op, self._phi_aliases))
+                            (pid, _replace_operands_in_value(op, aliases) if aliases else op)
                         )
                 final_instrs.append(
                     Phi(
@@ -3470,11 +3753,15 @@ class _ScopeLowerer:
                         span=phi.span,
                     )
                 )
-            for ins in blk.instrs:
-                final_instrs.append(_replace_operands_in_value(ins, self._phi_aliases))
+            if aliases:
+                for ins in blk.instrs:
+                    final_instrs.append(_replace_operands_in_value(ins, aliases))
+            else:
+                final_instrs.extend(blk.instrs)
 
             term = blk.terminator if blk.terminator is not None else Exit(span=self.bound.span)
-            term = _replace_operands_in_value(term, self._phi_aliases)
+            if aliases:
+                term = _replace_operands_in_value(term, aliases)
             frozen_blocks.append(
                 BasicBlock(
                     block_id=bid,
@@ -3484,7 +3771,11 @@ class _ScopeLowerer:
                 )
             )
 
-        final_edges = tuple(_replace_operands_in_value(e, self._phi_aliases) for e in clean_edges)
+        final_edges = (
+            tuple(_replace_operands_in_value(e, aliases) for e in clean_edges)
+            if aliases
+            else tuple(clean_edges)
+        )
         if self.bound.kind == "function" and self._ssa_eligible:
             non_param_ssa = self._ssa_eligible - set(self.bound.arg_names)
             if non_param_ssa:
@@ -3503,7 +3794,7 @@ class _ScopeLowerer:
                     self._ssa_eligible.difference_update(downgrade_names)
         exit_live = self._compute_exit_live_regs(frozen_blocks, preds)
         return IRScopeGraph(
-            lexical=self.bound.to_lexical_info(),
+            lexical=self._lexical_info(self.bound),
             blocks=tuple(frozen_blocks),
             entry_block=0,
             exception_edges=final_edges,
@@ -3516,33 +3807,58 @@ class _ScopeLowerer:
         frozen_blocks: Sequence[BasicBlock], final_edges: Sequence[ExceptionEdge]
     ) -> Set[Reg]:
         regs: Set[Reg] = set()
+        leaf_types = _IMMUTABLE_LEAF_TYPES
+        reg_cls = Reg
+        annotate_cls = Annotate
+        fields_cache = _FIELDS_READ_REGS_CACHE
+        get_fields = _get_fields_read_regs
+        regs_add = regs.add
 
-        def _walk(val: Any) -> None:
-            if isinstance(val, Reg):
-                regs.add(val)
-                return
-            if isinstance(val, (tuple, list, frozenset, set)):
-                for item in val:
-                    _walk(item)
-                return
-            if hasattr(val, "__dataclass_fields__"):
-                for f in fields(val):
-                    if f.name != "target":
-                        _walk(getattr(val, f.name))
-
+        stack: List[Any] = []
+        stack_pop = stack.pop
+        stack_extend = stack.extend
         for blk in frozen_blocks:
             for ins in blk.instrs:
-                if ins.__class__.__name__ == "Annotate":
+                if type(ins) is not annotate_cls:
+                    stack.append(ins)
+            stack.append(blk.terminator)
+        if final_edges:
+            stack.extend(final_edges)
+
+        while stack:
+            val = stack_pop()
+            val_type = type(val)
+            if val_type in leaf_types:
+                continue
+            if val_type is reg_cls:
+                regs_add(val)
+                continue
+            if val_type is tuple or val_type is list or val_type is frozenset or val_type is set:
+                if val:
+                    stack_extend(val)
+                continue
+            fnames = fields_cache.get(val_type)
+            if fnames is None:
+                if not hasattr(val, "__dataclass_fields__"):
                     continue
-                _walk(ins)
-            _walk(blk.terminator)
-        for edge in final_edges:
-            _walk(edge)
+                fnames = get_fields(val_type)
+            for fname in fnames:
+                sub = getattr(val, fname)
+                sub_type = type(sub)
+                if sub_type in leaf_types:
+                    continue
+                if sub_type is reg_cls:
+                    regs_add(sub)
+                else:
+                    stack.append(sub)
         return regs
 
     @classmethod
     def _downgrade_ssa_reg_value(cls, value: Any, names: Set[str]) -> Any:
-        if isinstance(value, Reg):
+        val_type = type(value)
+        if val_type in _IMMUTABLE_LEAF_TYPES:
+            return value
+        if val_type is Reg:
             if (
                 value.storage is StorageKind.LOCAL_SSA
                 and value.version is not None
@@ -3550,25 +3866,40 @@ class _ScopeLowerer:
             ):
                 return Reg(value.name, None, StorageKind.LOCAL_SSA)
             return value
-        if (
-            isinstance(value, (ConstOperand, SourceSpan, str, int, float, bool, bytes))
-            or value is None
-        ):
-            return value
-        if isinstance(value, tuple):
-            return tuple(cls._downgrade_ssa_reg_value(item, names) for item in value)
-        if isinstance(value, frozenset):
-            return frozenset(cls._downgrade_ssa_reg_value(item, names) for item in value)
-        if hasattr(value, "__dataclass_fields__"):
-            updates = {}
+        if val_type is tuple:
+            if not value:
+                return value
+            new_items: Optional[List[Any]] = None
+            for idx, item in enumerate(value):
+                new_item = cls._downgrade_ssa_reg_value(item, names)
+                if new_item is not item:
+                    if new_items is None:
+                        new_items = list(value[:idx])
+                    new_items.append(new_item)
+                elif new_items is not None:
+                    new_items.append(item)
+            return tuple(new_items) if new_items is not None else value
+        if val_type is frozenset:
+            if not value:
+                return value
             changed = False
-            for f in fields(value):
-                old_val = getattr(value, f.name)
+            out = []
+            for item in value:
+                new_item = cls._downgrade_ssa_reg_value(item, names)
+                if new_item is not item:
+                    changed = True
+                out.append(new_item)
+            return frozenset(out) if changed else value
+        if hasattr(value, "__dataclass_fields__"):
+            updates = None
+            for fname in _get_fields_no_span(val_type):
+                old_val = getattr(value, fname)
                 new_val = cls._downgrade_ssa_reg_value(old_val, names)
                 if new_val is not old_val:
-                    updates[f.name] = new_val
-                    changed = True
-            return replace(value, **updates) if changed else value
+                    if updates is None:
+                        updates = {}
+                    updates[fname] = new_val
+            return replace(value, **updates) if updates is not None else value
         return value
 
     @classmethod
@@ -3602,56 +3933,88 @@ class _ScopeLowerer:
     def _compute_exit_live_regs(
         self, frozen_blocks: Sequence[BasicBlock], preds: Dict[BlockId, Set[BlockId]]
     ) -> Tuple[Reg, ...]:
-        if not self._ssa_eligible or not frozen_blocks:
+        ssa_eligible = self._ssa_eligible
+        if not ssa_eligible or not frozen_blocks:
             return ()
         exit_bids = [
-            blk.block_id for blk in frozen_blocks if isinstance(blk.terminator, (Return, Exit))
+            blk.block_id for blk in frozen_blocks if type(blk.terminator) in _EXIT_TERM_TYPES
         ]
         if not exit_bids:
             return ()
 
-        # Map each (blk_id, var_name) to its last SSA definition inside that block.
-        last_def_in_block: Dict[Tuple[BlockId, str], Reg] = {}
+        sorted_names = sorted(ssa_eligible)
+        name_to_bit = {name: 1 << idx for idx, name in enumerate(sorted_names)}
+        def_mask: Dict[BlockId, int] = {}
+        def_blocks_by_name: Dict[str, List[Tuple[BlockId, Reg]]] = {}
+        local_ssa = StorageKind.LOCAL_SSA
+        annotate_cls = Annotate
+        reg_cls = Reg
         for blk in frozen_blocks:
+            bid = blk.block_id
+            last_in_blk: Dict[str, Reg] = {}
             for ins in blk.instrs:
-                if ins.__class__.__name__ == "Annotate":
+                if type(ins) is annotate_cls:
                     continue
                 tgt = getattr(ins, "target", None)
-                if (
-                    isinstance(tgt, Reg)
-                    and tgt.storage is StorageKind.LOCAL_SSA
-                    and tgt.name in self._ssa_eligible
-                ):
-                    last_def_in_block[(blk.block_id, tgt.name)] = tgt
+                if type(tgt) is reg_cls and tgt.storage is local_ssa and tgt.name in ssa_eligible:
+                    last_in_blk[tgt.name] = tgt
+            if last_in_blk:
+                mask = 0
+                for name, reg in last_in_blk.items():
+                    mask |= name_to_bit[name]
+                    entries = def_blocks_by_name.get(name)
+                    if entries is None:
+                        def_blocks_by_name[name] = [(bid, reg)]
+                    else:
+                        entries.append((bid, reg))
+                def_mask[bid] = mask
+
+        all_mask = (1 << len(sorted_names)) - 1
+        reached: Dict[BlockId, int] = {}
+        worklist: deque[BlockId] = deque()
+        in_worklist: Set[BlockId] = set()
+        for bid in exit_bids:
+            if bid not in reached:
+                reached[bid] = all_mask
+                worklist.append(bid)
+                in_worklist.add(bid)
+
+        while worklist:
+            bid = worklist.popleft()
+            in_worklist.remove(bid)
+            blk_preds = preds.get(bid)
+            if not blk_preds:
+                continue
+            prop = reached[bid] & ~def_mask.get(bid, 0)
+            if not prop:
+                continue
+            for p_bid in blk_preds:
+                prev_r = reached.get(p_bid, 0)
+                new_bits = prop & ~prev_r
+                if new_bits:
+                    reached[p_bid] = prev_r | new_bits
+                    if p_bid not in in_worklist:
+                        worklist.append(p_bid)
+                        in_worklist.add(p_bid)
 
         live_out: List[Reg] = []
         seen_regs: Set[Reg] = set()
-        for name in sorted(self._ssa_eligible):
-            entry_reg = self._entry_reg(name)
-            queue = deque(exit_bids)
-            visited: Set[BlockId] = set()
-            while queue:
-                bid = queue.popleft()
-                if bid in visited:
-                    continue
-                visited.add(bid)
-                blk_def = last_def_in_block.get((bid, name))
-                if blk_def is not None:
-                    if blk_def not in seen_regs:
-                        seen_regs.add(blk_def)
-                        live_out.append(blk_def)
-                    continue
-                blk_preds = preds.get(bid, ())
-                if not blk_preds:
-                    if (
-                        bid == 0
-                        and entry_reg.storage is StorageKind.PARAM
-                        and entry_reg not in seen_regs
-                    ):
-                        seen_regs.add(entry_reg)
-                        live_out.append(entry_reg)
-                else:
-                    queue.extend(blk_preds)
+        param_storage = StorageKind.PARAM
+        entry_reached = reached.get(0, 0) if not preds.get(0) else 0
+        entry_def = def_mask.get(0, 0)
+        for name in sorted_names:
+            bit = name_to_bit[name]
+            entries = def_blocks_by_name.get(name)
+            if entries:
+                for bid, reg in entries:
+                    if (reached.get(bid, 0) & bit) and reg not in seen_regs:
+                        seen_regs.add(reg)
+                        live_out.append(reg)
+            if (entry_reached & bit) and not (entry_def & bit):
+                entry_reg = self._entry_reg(name)
+                if entry_reg.storage is param_storage and entry_reg not in seen_regs:
+                    seen_regs.add(entry_reg)
+                    live_out.append(entry_reg)
         return tuple(live_out)
 
 
@@ -3690,14 +4053,22 @@ def _build_declared_headers(
             decorator_labels=bound.decorator_labels,
         )
     elif bound.kind == "function":
-        param_specs = tuple(
-            ParamSpec(
-                name=pname,
-                kind=pkind,
-                annotation_text=bound.param_annotation_texts.get(pname),
+        param_anns = bound.param_annotation_texts
+        if param_anns:
+            param_specs = tuple(
+                [
+                    ParamSpec(
+                        name=pname,
+                        kind=pkind,
+                        annotation_text=param_anns.get(pname),
+                    )
+                    for pname, pkind in bound.param_kinds
+                ]
             )
-            for pname, pkind in bound.param_kinds
-        )
+        else:
+            param_specs = tuple(
+                [ParamSpec(name=pname, kind=pkind) for pname, pkind in bound.param_kinds]
+            )
         func_meta = FuncMetadata(
             params=param_specs,
             return_annotation_text=bound.return_annotation_text,
@@ -3797,6 +4168,7 @@ def prepare_module_lowering(
         node_map=bound.node_map,
         flow_sensitive_ssa=flow_sensitive_ssa,
         deferred_callbacks=deferred if lazy_functions else None,
+        declared_headers=headers,
     ).lower_scope_body(tree.body)
     graphs = {scope.qualname: scope for scope in module_graph.iter_all_scopes()}
     return CanonicalLoweringSession(

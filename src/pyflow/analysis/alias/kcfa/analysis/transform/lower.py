@@ -51,40 +51,67 @@ class Lower(Transform):
         graph = session.module_graph
         scope_mgr = world.scope_manager
 
-        def _bind_canonical_subscopes(parent_scope: Any, scope_graph: IRScopeGraph) -> None:
-            for sub in scope_graph.subscopes:
-                scope_mgr.set_ir(sub, "canonical_ir", sub)
-                scope_mgr.set_ir(sub, "lexical_info", sub.lexical)
-                scope_mgr.set_ir(sub, "lowering_session", session)
-                scope_mgr.father.setdefault(sub, parent_scope)
-                scope_mgr.scopes.add(sub)
-                scope_mgr.names2scope[sub.qualname] = sub
-                scope_mgr.subscope_idx[(parent_scope, sub.name)] = sub
-                children = scope_mgr.subscopes.setdefault(parent_scope, [])
-                if sub not in children:
-                    children.append(sub)
-                _bind_canonical_subscopes(sub, sub)
+        obj_ir = scope_mgr._scope_obj_ir
+        scope_ir = scope_mgr.scope_ir
+        father_setdefault = scope_mgr.father.setdefault
+        scopes_add = scope_mgr.scopes.add
+        names2scope = scope_mgr.names2scope
+        subscope_idx = scope_mgr.subscope_idx
+        subscopes_map = scope_mgr.subscopes
 
-        def _iter_eager_scopes(scope_graph: IRScopeGraph):
-            yield scope_graph
-            for sub in scope_graph.subscopes:
-                if sub.lexical.kind != "function":
-                    yield from _iter_eager_scopes(sub)
+        def _bind_canonical_subscopes(root_parent: Any, root_graph: IRScopeGraph) -> None:
+            stack = [(root_parent, root_graph)]
+            while stack:
+                parent_scope, scope_graph = stack.pop()
+                subs = scope_graph.subscopes
+                if not subs:
+                    continue
+                children = subscopes_map.get(parent_scope)
+                if children is None:
+                    children = []
+                    subscopes_map[parent_scope] = children
+                    seen_children = None
+                else:
+                    seen_children = set(children)
+                for sub in subs:
+                    lex = sub.lexical
+                    qn = lex.qualname
+                    sub_id = id(sub)
+                    obj_ir[(sub_id, "canonical_ir")] = sub
+                    scope_ir[(qn, "canonical_ir")] = sub
+                    obj_ir[(sub_id, "lexical_info")] = lex
+                    scope_ir[(qn, "lexical_info")] = lex
+                    obj_ir[(sub_id, "lowering_session")] = session
+                    scope_ir[(qn, "lowering_session")] = session
+                    father_setdefault(sub, parent_scope)
+                    scopes_add(sub)
+                    names2scope[qn] = sub
+                    subscope_idx[(parent_scope, lex.name)] = sub
+                    if seen_children is None:
+                        children.append(sub)
+                    elif sub not in seen_children:
+                        seen_children.add(sub)
+                        children.append(sub)
+                    if sub.subscopes:
+                        stack.append((sub, sub))
 
-        imports = [
-            ins
-            for scope_graph in graph.iter_all_scopes()
-            for blk in scope_graph.blocks
-            for ins in blk.instrs
-            if isinstance(ins, ImportModule)
-        ]
-        top_level_imports = [
-            ins
-            for scope_graph in _iter_eager_scopes(graph)
-            for blk in scope_graph.blocks
-            for ins in blk.instrs
-            if isinstance(ins, ImportModule)
-        ]
+        imports = []
+        top_level_imports = []
+        import_cls = ImportModule
+        scope_stack = [(graph, True)]
+        while scope_stack:
+            scope_graph, is_eager = scope_stack.pop()
+            for blk in scope_graph.blocks:
+                for ins in blk.instrs:
+                    if type(ins) is import_cls:
+                        imports.append(ins)
+                        if is_eager:
+                            top_level_imports.append(ins)
+            subs = scope_graph.subscopes
+            if subs:
+                for sub in reversed(subs):
+                    scope_stack.append((sub, is_eager and sub.lexical.kind != "function"))
+
         scope_mgr.set_ir(module, "canonical_ir", graph)
         scope_mgr.set_ir(module, "lexical_info", graph.lexical)
         scope_mgr.set_ir(module, "lowering_session", session)

@@ -9,6 +9,93 @@ from typing import Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tupl
 from pyflow.ir.canonical import ClassFieldSpec, ScopeLexicalInfo, SourceSpan
 
 _DYNAMIC_EXEC_NAMES: FrozenSet[str] = frozenset({"exec", "eval", "locals", "globals", "vars"})
+_EMPTY_FROZENSET: FrozenSet[str] = frozenset()
+_EMPTY_INT_FROZENSET: FrozenSet[int] = frozenset()
+_TYPING_MODULES: FrozenSet[str] = frozenset({"typing", "typing_extensions"})
+_DESCRIPTOR_NAMES: FrozenSet[str] = frozenset({"classmethod", "staticmethod", "property"})
+_ACCESSOR_ATTRS: FrozenSet[str] = frozenset({"getter", "setter", "deleter"})
+
+_Name = ast.Name
+_Load = ast.Load
+_Store = ast.Store
+_Del = ast.Del
+_Constant = ast.Constant
+_NamedExpr = ast.NamedExpr
+_Lambda = ast.Lambda
+_GeneratorExp = ast.GeneratorExp
+_ListComp = ast.ListComp
+_SetComp = ast.SetComp
+_DictComp = ast.DictComp
+_Attribute = ast.Attribute
+_Yield = ast.Yield
+_YieldFrom = ast.YieldFrom
+_Call = ast.Call
+_BinOp = ast.BinOp
+_BoolOp = ast.BoolOp
+_Compare = ast.Compare
+_UnaryOp = ast.UnaryOp
+_Subscript = ast.Subscript
+_Tuple = ast.Tuple
+_List = ast.List
+_Dict = ast.Dict
+_Set = ast.Set
+_IfExp = ast.IfExp
+_JoinedStr = ast.JoinedStr
+_FormattedValue = ast.FormattedValue
+_Await = ast.Await
+_Starred = ast.Starred
+_Slice = ast.Slice
+_Keyword = ast.keyword
+_FunctionDef = ast.FunctionDef
+_AsyncFunctionDef = ast.AsyncFunctionDef
+_ClassDef = ast.ClassDef
+_Global = ast.Global
+_Nonlocal = ast.Nonlocal
+_Import = ast.Import
+_ImportFrom = ast.ImportFrom
+_Assign = ast.Assign
+_AnnAssign = ast.AnnAssign
+_AugAssign = ast.AugAssign
+_Delete = ast.Delete
+_For = ast.For
+_AsyncFor = ast.AsyncFor
+_While = ast.While
+_If = ast.If
+_With = ast.With
+_AsyncWith = ast.AsyncWith
+_Try = ast.Try
+_TryStar = ast.TryStar
+_Return = ast.Return
+_Raise = ast.Raise
+_Assert = ast.Assert
+_Expr = ast.Expr
+_TypeAlias = getattr(ast, "TypeAlias", None)
+_Match = getattr(ast, "Match", None)
+_ITER_CHILD_NODES = ast.iter_child_nodes
+
+
+def _has_docstring_candidate(stmts: Sequence[ast.stmt]) -> bool:
+    if not stmts:
+        return False
+    first = stmts[0]
+    if type(first) is not _Expr:
+        return False
+    val = first.value
+    return type(val) is _Constant and type(val.value) is str
+
+
+def _contains_await(roots: Sequence[ast.AST]) -> bool:
+    stack: List[ast.AST] = list(roots)
+    while stack:
+        cur = stack.pop()
+        cur_type = type(cur)
+        if cur_type is _Await:
+            return True
+        if cur_type is _Name or cur_type is _Constant:
+            continue
+        stack.extend(_ITER_CHILD_NODES(cur))
+    return False
+
 
 _BASE_BUILTIN_TYPES = frozenset(
     {
@@ -133,37 +220,90 @@ def shadowed_overload_indices(
     overload_names: Optional[Set[str]] = None,
 ) -> FrozenSet[int]:
     """Return statement indices of ``@overload`` stubs overridden by concrete definitions."""
-    mod_names = set(typing_mod_names or ())
-    ovl_names = set(overload_names or ())
-    overload_idx: Dict[str, List[int]] = {}
-    last_concrete: Dict[str, int] = {}
+    if not stmts:
+        return _EMPTY_INT_FROZENSET
+    mod_names: Set[str] | FrozenSet[str] = (
+        typing_mod_names if typing_mod_names else _EMPTY_FROZENSET
+    )
+    ovl_names: Set[str] | FrozenSet[str] = overload_names if overload_names else _EMPTY_FROZENSET
+    mod_copied = False
+    ovl_copied = False
+    overload_idx: Optional[Dict[str, List[int]]] = None
+    last_concrete: Optional[Dict[str, int]] = None
+    typing_mods = _TYPING_MODULES
+    func_def = _FunctionDef
+    async_func_def = _AsyncFunctionDef
+    import_cls = _Import
+    import_from_cls = _ImportFrom
+    name_cls = _Name
+    attr_cls = _Attribute
     for idx, stmt in enumerate(stmts):
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                if alias.name in ("typing", "typing_extensions") and "." not in alias.name:
-                    mod_names.add(alias.asname or alias.name)
-        elif isinstance(stmt, ast.ImportFrom):
-            if stmt.level == 0 and stmt.module in ("typing", "typing_extensions"):
-                for alias in stmt.names:
-                    if alias.name == "overload":
-                        ovl_names.add(alias.asname or alias.name)
-                    elif alias.name == "*":
-                        ovl_names.add("overload")
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            is_ovl = any(
-                _is_overload_decorator(dec, mod_names, ovl_names) for dec in stmt.decorator_list
-            )
+        stmt_type = type(stmt)
+        if stmt_type is func_def or stmt_type is async_func_def:
+            decs = stmt.decorator_list
+            is_ovl = False
+            if decs:
+                for dec in decs:
+                    dec_type = type(dec)
+                    if dec_type is name_cls:
+                        did = dec.id
+                        if did == "overload" or did in ovl_names:
+                            is_ovl = True
+                            break
+                    elif dec_type is attr_cls and dec.attr == "overload":
+                        val = dec.value
+                        if type(val) is name_cls:
+                            vid = val.id
+                            if vid in typing_mods or vid in mod_names:
+                                is_ovl = True
+                                break
             if is_ovl:
-                overload_idx.setdefault(stmt.name, []).append(idx)
-            else:
+                if overload_idx is None:
+                    overload_idx = {}
+                indices = overload_idx.get(stmt.name)
+                if indices is None:
+                    overload_idx[stmt.name] = [idx]
+                else:
+                    indices.append(idx)
+            elif overload_idx is not None and stmt.name in overload_idx:
+                if last_concrete is None:
+                    last_concrete = {}
                 last_concrete[stmt.name] = idx
-    skipped: Set[int] = set()
+        elif stmt_type is import_cls:
+            for alias in stmt.names:
+                aname = alias.name
+                if aname in typing_mods:
+                    bound = alias.asname or aname
+                    if bound not in mod_names:
+                        if not mod_copied:
+                            mod_names = set(mod_names)
+                            mod_copied = True
+                        mod_names.add(bound)
+        elif stmt_type is import_from_cls:
+            if stmt.level == 0 and stmt.module in typing_mods:
+                for alias in stmt.names:
+                    aname = alias.name
+                    if aname == "overload":
+                        bound = alias.asname or aname
+                    elif aname == "*":
+                        bound = "overload"
+                    else:
+                        continue
+                    if bound not in ovl_names:
+                        if not ovl_copied:
+                            ovl_names = set(ovl_names)
+                            ovl_copied = True
+                        ovl_names.add(bound)
+    if not overload_idx or not last_concrete:
+        return _EMPTY_INT_FROZENSET
+    skipped: List[int] = []
     for name, indices in overload_idx.items():
         concrete_idx = last_concrete.get(name, -1)
-        for idx in indices:
-            if idx < concrete_idx:
-                skipped.add(idx)
-    return frozenset(skipped)
+        if concrete_idx >= 0:
+            for idx in indices:
+                if idx < concrete_idx:
+                    skipped.append(idx)
+    return frozenset(skipped) if skipped else _EMPTY_INT_FROZENSET
 
 
 def _compute_definitely_declared_names(stmts: Sequence[ast.stmt]) -> FrozenSet[str]:
@@ -471,35 +611,48 @@ class BoundScope:
 
     def single_write_globals(self) -> FrozenSet[str]:
         if self.kind != "module":
-            return frozenset()
-        return frozenset(
+            return _EMPTY_FROZENSET
+        write_counts = self.write_counts
+        if not write_counts:
+            return _EMPTY_FROZENSET
+        sub_read = self.subscope_read_globals
+        sub_mut = self.subscope_mutated_globals
+        globs = self.globals
+        result = [
             name
-            for name, cnt in self.write_counts.items()
-            if cnt == 1
-            and name not in self.subscope_read_globals
-            and name not in self.subscope_mutated_globals
-            and name not in self.globals
-        )
+            for name, cnt in write_counts.items()
+            if cnt == 1 and name not in sub_read and name not in sub_mut and name not in globs
+        ]
+        return frozenset(result) if result else _EMPTY_FROZENSET
 
     def to_lexical_info(self) -> ScopeLexicalInfo:
+        empty = _EMPTY_FROZENSET
         return ScopeLexicalInfo(
             qualname=self.qualname,
             name=self.name,
             kind=self.kind,
             span=self.span,
-            arg_names=frozenset(self.arg_names),
-            locals=frozenset(self.locals),
-            globals=frozenset(self.globals),
-            nonlocals=frozenset(self.nonlocals),
-            cell_vars=frozenset(self.cell_vars),
-            free_vars=frozenset(self.free_vars),
-            definitely_declared_names=frozenset(self.definitely_declared_names),
-            single_write_globals=self.single_write_globals(),
-            implicit_globals=frozenset(self.implicit_globals),
+            arg_names=frozenset(self.arg_names) if self.arg_names else empty,
+            locals=frozenset(self.locals) if self.locals else empty,
+            globals=frozenset(self.globals) if self.globals else empty,
+            nonlocals=frozenset(self.nonlocals) if self.nonlocals else empty,
+            cell_vars=frozenset(self.cell_vars) if self.cell_vars else empty,
+            free_vars=frozenset(self.free_vars) if self.free_vars else empty,
+            definitely_declared_names=(
+                frozenset(self.definitely_declared_names)
+                if self.definitely_declared_names
+                else empty
+            ),
+            single_write_globals=(self.single_write_globals() if self.kind == "module" else empty),
+            implicit_globals=frozenset(self.implicit_globals) if self.implicit_globals else empty,
             has_dynamic_exec=self.has_dynamic_exec,
             docstring=self.docstring,
-            loaded_names=frozenset(self.loaded_names),
-            non_descriptor_loaded_names=frozenset(self.non_descriptor_loaded_names),
+            loaded_names=frozenset(self.loaded_names) if self.loaded_names else empty,
+            non_descriptor_loaded_names=(
+                frozenset(self.non_descriptor_loaded_names)
+                if self.non_descriptor_loaded_names
+                else empty
+            ),
         )
 
 
@@ -566,11 +719,11 @@ class _ScopeBinder:
             name=name,
             kind="module",
             span=span,
-            docstring=ast.get_docstring(tree),
+            docstring=ast.get_docstring(tree) if _has_docstring_candidate(tree.body) else None,
         )
         self.used_qualnames.add(qualname)
         self.node_map[id(tree)] = root
-        self._scan_stmt_list(tree.body, root, comp_targets=frozenset())
+        self._scan_stmt_list(tree.body, root, _EMPTY_FROZENSET)
         root.definitely_declared_names = set(_compute_definitely_declared_names(tree.body))
         self._finalize_tree(root)
         root.node_map = self.node_map
@@ -596,7 +749,7 @@ class _ScopeBinder:
             root.globals.update(self.root_parent_lexical.globals)
             root.nonlocals.update(self.root_parent_lexical.nonlocals)
         self.used_qualnames.add(qualname)
-        self._scan_stmt_list(stmts, root, comp_targets=frozenset())
+        self._scan_stmt_list(stmts, root, _EMPTY_FROZENSET)
         root.definitely_declared_names = set(_compute_definitely_declared_names(stmts))
         self._finalize_tree(root)
         root.node_map = self.node_map
@@ -630,258 +783,496 @@ class _ScopeBinder:
         self,
         expr: Optional[ast.expr],
         scope: BoundScope,
-        *,
-        comp_targets: FrozenSet[str],
+        comp_targets: FrozenSet[str] = _EMPTY_FROZENSET,
         in_bare_descriptor_decorator: bool = False,
     ) -> None:
         if expr is None:
             return
-        if isinstance(expr, ast.Name):
-            if expr.id in _DYNAMIC_EXEC_NAMES and expr.id not in comp_targets:
-                scope.has_dynamic_exec = True
-            if isinstance(expr.ctx, ast.Load):
-                if expr.id not in comp_targets:
-                    scope.loaded_names.add(expr.id)
-                    if not in_bare_descriptor_decorator:
-                        scope.non_descriptor_loaded_names.add(expr.id)
-            elif isinstance(expr.ctx, ast.Store):
-                if expr.id not in comp_targets:
-                    scope.bound_names.add(expr.id)
-            elif isinstance(expr.ctx, ast.Del):
-                if expr.id not in comp_targets:
-                    scope.deleted_names.add(expr.id)
-                    scope.bound_names.add(expr.id)
+        if in_bare_descriptor_decorator and type(expr) is _Name:
+            nid = expr.id
+            if not comp_targets or nid not in comp_targets:
+                if nid in _DYNAMIC_EXEC_NAMES:
+                    scope.has_dynamic_exec = True
+                ctx_type = type(expr.ctx)
+                if ctx_type is _Load:
+                    scope.loaded_names.add(nid)
+                elif ctx_type is _Store:
+                    scope.bound_names.add(nid)
+                elif ctx_type is _Del:
+                    scope.deleted_names.add(nid)
+                    scope.bound_names.add(nid)
             return
-        if isinstance(expr, ast.Constant):
-            return
-        if isinstance(expr, ast.NamedExpr):
-            self._scan_expr(expr.value, scope, comp_targets=comp_targets)
-            if isinstance(expr.target, ast.Name):
-                walrus_owner = self._walrus_target_scope(scope)
-                walrus_owner.bound_names.add(expr.target.id)
-                self._record_module_write(walrus_owner, expr.target.id)
-                if walrus_owner is not scope:
-                    if walrus_owner.kind in ("function", "class"):
-                        scope.nonlocals.add(expr.target.id)
-                    else:
-                        scope.globals.add(expr.target.id)
-            return
-        if isinstance(expr, ast.Lambda):
-            for default_expr in expr.args.defaults:
-                self._scan_expr(default_expr, scope, comp_targets=comp_targets)
-            for kw_default in expr.args.kw_defaults:
-                self._scan_expr(kw_default, scope, comp_targets=comp_targets)
-            line = getattr(expr, "lineno", 0)
-            col = getattr(expr, "col_offset", 0)
-            qual = self._unique_qualname(f"{scope.qualname}.<lambda>@{line}:{col}")
-            arg_names, param_kinds = _extract_param_specs(expr.args)
-            child = BoundScope(
-                node=expr,
-                qualname=qual,
-                name="<lambda>",
-                kind="function",
-                span=SourceSpan.from_node(expr, filename=self.filename, qualname=qual),
-                parent=scope,
-                arg_names=arg_names,
-                param_kinds=param_kinds,
-                is_lambda=True,
-                typing_module_names=set(scope.typing_module_names),
-                typing_overload_names=set(scope.typing_overload_names),
-                type_checking_names=set(scope.type_checking_names),
-            )
-            scope.children.append(child)
-            self.node_map[id(expr)] = child
-            self._scan_expr(expr.body, child, comp_targets=frozenset())
-            return
-        if isinstance(expr, ast.GeneratorExp):
-            if expr.generators:
-                self._scan_expr(expr.generators[0].iter, scope, comp_targets=comp_targets)
-            line = getattr(expr, "lineno", 0)
-            col = getattr(expr, "col_offset", 0)
-            qual = self._unique_qualname(f"{scope.qualname}.<genexpr>@{line}:{col}")
-            is_async = any(getattr(gen, "is_async", 0) for gen in expr.generators) or any(
-                isinstance(sub, ast.Await)
-                for root in [expr.elt, *(cond for g in expr.generators for cond in g.ifs)]
-                for sub in ast.walk(root)
-            )
-            child = BoundScope(
-                node=expr,
-                qualname=qual,
-                name="<genexpr>",
-                kind="function",
-                span=SourceSpan.from_node(expr, filename=self.filename, qualname=qual),
-                parent=scope,
-                is_async=is_async,
-                is_generator=True,
-                typing_module_names=set(scope.typing_module_names),
-                typing_overload_names=set(scope.typing_overload_names),
-                type_checking_names=set(scope.type_checking_names),
-            )
-            scope.children.append(child)
-            self.node_map[id(expr)] = child
-            inner_targets: Set[str] = set()
-            for idx, comp in enumerate(expr.generators):
-                if idx > 0:
-                    self._scan_expr(comp.iter, child, comp_targets=frozenset(inner_targets))
-                inner_targets.update(_iter_target_names(comp.target))
-                child.bound_names.update(inner_targets)
-                for cond in comp.ifs:
-                    self._scan_expr(cond, child, comp_targets=frozenset(inner_targets))
-            self._scan_expr(expr.elt, child, comp_targets=frozenset(inner_targets))
-            return
-        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp)):
-            local_targets = set(comp_targets)
-            for idx, comp in enumerate(expr.generators):
-                self._scan_expr(comp.iter, scope, comp_targets=frozenset(local_targets))
-                local_targets.update(_iter_target_names(comp.target))
-                for cond in comp.ifs:
-                    self._scan_expr(cond, scope, comp_targets=frozenset(local_targets))
-            if isinstance(expr, ast.DictComp):
-                self._scan_expr(expr.key, scope, comp_targets=frozenset(local_targets))
-                self._scan_expr(expr.value, scope, comp_targets=frozenset(local_targets))
-            else:
-                self._scan_expr(expr.elt, scope, comp_targets=frozenset(local_targets))
-            return
-        if isinstance(expr, ast.Attribute):
-            if expr.attr in _DYNAMIC_EXEC_NAMES:
-                scope.has_dynamic_exec = True
-            self._scan_expr(expr.value, scope, comp_targets=comp_targets)
-            return
-        if isinstance(expr, (ast.Yield, ast.YieldFrom)):
-            scope.is_generator = True
-            if expr.value is not None:
-                self._scan_expr(expr.value, scope, comp_targets=comp_targets)
-            return
-        for child_node in ast.iter_child_nodes(expr):
-            self._scan_expr(child_node, scope, comp_targets=comp_targets)
+
+        dyn_names = _DYNAMIC_EXEC_NAMES
+        loaded_add = scope.loaded_names.add
+        non_desc_add = scope.non_descriptor_loaded_names.add
+        bound_add = scope.bound_names.add
+        deleted_add = scope.deleted_names.add
+        has_ct = bool(comp_targets)
+
+        name_cls = _Name
+        load_cls = _Load
+        store_cls = _Store
+        del_cls = _Del
+        const_cls = _Constant
+        attr_cls = _Attribute
+        call_cls = _Call
+        binop_cls = _BinOp
+        boolop_cls = _BoolOp
+        compare_cls = _Compare
+        unary_cls = _UnaryOp
+        subscr_cls = _Subscript
+        tuple_cls = _Tuple
+        list_cls = _List
+        dict_cls = _Dict
+        set_cls = _Set
+        ifexp_cls = _IfExp
+        joined_cls = _JoinedStr
+        fval_cls = _FormattedValue
+        await_cls = _Await
+        starred_cls = _Starred
+        slice_cls = _Slice
+        kw_cls = _Keyword
+        named_cls = _NamedExpr
+        lambda_cls = _Lambda
+        genexp_cls = _GeneratorExp
+        listcomp_cls = _ListComp
+        setcomp_cls = _SetComp
+        dictcomp_cls = _DictComp
+        yield_cls = _Yield
+        yieldfrom_cls = _YieldFrom
+
+        stack: List[ast.AST] = [expr]
+        stack_pop = stack.pop
+        stack_append = stack.append
+        stack_extend = stack.extend
+
+        while stack:
+            cur = stack_pop()
+            cur_type = type(cur)
+            if cur_type is name_cls:
+                nid = cur.id
+                if has_ct and nid in comp_targets:
+                    continue
+                if nid in dyn_names:
+                    scope.has_dynamic_exec = True
+                ctx_type = type(cur.ctx)
+                if ctx_type is load_cls:
+                    loaded_add(nid)
+                    non_desc_add(nid)
+                elif ctx_type is store_cls:
+                    bound_add(nid)
+                elif ctx_type is del_cls:
+                    deleted_add(nid)
+                    bound_add(nid)
+                continue
+            if cur_type is const_cls:
+                continue
+            if cur_type is attr_cls:
+                if cur.attr in dyn_names:
+                    scope.has_dynamic_exec = True
+                stack_append(cur.value)
+                continue
+            if cur_type is call_cls:
+                kws = cur.keywords
+                if kws:
+                    for i in range(len(kws) - 1, -1, -1):
+                        stack_append(kws[i].value)
+                args = cur.args
+                if args:
+                    stack_extend(reversed(args))
+                stack_append(cur.func)
+                continue
+            if cur_type is binop_cls:
+                stack_append(cur.right)
+                stack_append(cur.left)
+                continue
+            if cur_type is subscr_cls:
+                stack_append(cur.slice)
+                stack_append(cur.value)
+                continue
+            if cur_type is tuple_cls or cur_type is list_cls or cur_type is set_cls:
+                elts = cur.elts
+                if elts:
+                    stack_extend(reversed(elts))
+                continue
+            if cur_type is dict_cls:
+                keys = cur.keys
+                values = cur.values
+                for i in range(len(keys) - 1, -1, -1):
+                    v = values[i]
+                    if v is not None:
+                        stack_append(v)
+                    k = keys[i]
+                    if k is not None:
+                        stack_append(k)
+                continue
+            if cur_type is compare_cls:
+                comps = cur.comparators
+                if comps:
+                    stack_extend(reversed(comps))
+                stack_append(cur.left)
+                continue
+            if cur_type is boolop_cls:
+                vals = cur.values
+                if vals:
+                    stack_extend(reversed(vals))
+                continue
+            if cur_type is unary_cls:
+                stack_append(cur.operand)
+                continue
+            if cur_type is ifexp_cls:
+                stack_append(cur.orelse)
+                stack_append(cur.body)
+                stack_append(cur.test)
+                continue
+            if cur_type is joined_cls:
+                vals = cur.values
+                if vals:
+                    stack_extend(reversed(vals))
+                continue
+            if cur_type is fval_cls:
+                fspec = cur.format_spec
+                if fspec is not None:
+                    stack_append(fspec)
+                stack_append(cur.value)
+                continue
+            if cur_type is await_cls or cur_type is starred_cls:
+                stack_append(cur.value)
+                continue
+            if cur_type is slice_cls:
+                if cur.step is not None:
+                    stack_append(cur.step)
+                if cur.upper is not None:
+                    stack_append(cur.upper)
+                if cur.lower is not None:
+                    stack_append(cur.lower)
+                continue
+            if cur_type is kw_cls:
+                stack_append(cur.value)
+                continue
+            if cur_type is named_cls:
+                if type(cur.target) is name_cls:
+                    walrus_owner = self._walrus_target_scope(scope)
+                    walrus_owner.bound_names.add(cur.target.id)
+                    self._record_module_write(walrus_owner, cur.target.id)
+                    if walrus_owner is not scope:
+                        if walrus_owner.kind in ("function", "class"):
+                            scope.nonlocals.add(cur.target.id)
+                        else:
+                            scope.globals.add(cur.target.id)
+                stack_append(cur.value)
+                continue
+            if cur_type is lambda_cls:
+                for default_expr in cur.args.defaults:
+                    self._scan_expr(default_expr, scope, comp_targets)
+                for kw_default in cur.args.kw_defaults:
+                    if kw_default is not None:
+                        self._scan_expr(kw_default, scope, comp_targets)
+                line = getattr(cur, "lineno", 0)
+                col = getattr(cur, "col_offset", 0)
+                qual = self._unique_qualname(f"{scope.qualname}.<lambda>@{line}:{col}")
+                arg_names, param_kinds = _extract_param_specs(cur.args)
+                child = BoundScope(
+                    node=cur,
+                    qualname=qual,
+                    name="<lambda>",
+                    kind="function",
+                    span=SourceSpan.from_node(cur, filename=self.filename, qualname=qual),
+                    parent=scope,
+                    arg_names=arg_names,
+                    param_kinds=param_kinds,
+                    is_lambda=True,
+                    typing_module_names=(
+                        scope.typing_module_names.copy() if scope.typing_module_names else set()
+                    ),
+                    typing_overload_names=(
+                        scope.typing_overload_names.copy() if scope.typing_overload_names else set()
+                    ),
+                    type_checking_names=(
+                        scope.type_checking_names.copy() if scope.type_checking_names else set()
+                    ),
+                )
+                scope.children.append(child)
+                self.node_map[id(cur)] = child
+                self._scan_expr(cur.body, child, _EMPTY_FROZENSET)
+                continue
+            if cur_type is genexp_cls:
+                if cur.generators:
+                    self._scan_expr(cur.generators[0].iter, scope, comp_targets)
+                line = getattr(cur, "lineno", 0)
+                col = getattr(cur, "col_offset", 0)
+                qual = self._unique_qualname(f"{scope.qualname}.<genexpr>@{line}:{col}")
+                is_async = any(getattr(gen, "is_async", 0) for gen in cur.generators)
+                if not is_async:
+                    roots: List[ast.AST] = [cur.elt]
+                    for g in cur.generators:
+                        if g.ifs:
+                            roots.extend(g.ifs)
+                    is_async = _contains_await(roots)
+                child = BoundScope(
+                    node=cur,
+                    qualname=qual,
+                    name="<genexpr>",
+                    kind="function",
+                    span=SourceSpan.from_node(cur, filename=self.filename, qualname=qual),
+                    parent=scope,
+                    is_async=is_async,
+                    is_generator=True,
+                    typing_module_names=(
+                        scope.typing_module_names.copy() if scope.typing_module_names else set()
+                    ),
+                    typing_overload_names=(
+                        scope.typing_overload_names.copy() if scope.typing_overload_names else set()
+                    ),
+                    type_checking_names=(
+                        scope.type_checking_names.copy() if scope.type_checking_names else set()
+                    ),
+                )
+                scope.children.append(child)
+                self.node_map[id(cur)] = child
+                inner_targets: Set[str] = set()
+                for idx, comp in enumerate(cur.generators):
+                    if idx > 0:
+                        self._scan_expr(
+                            comp.iter,
+                            child,
+                            frozenset(inner_targets) if inner_targets else _EMPTY_FROZENSET,
+                        )
+                    t_names = _iter_target_names(comp.target)
+                    inner_targets.update(t_names)
+                    child.bound_names.update(t_names)
+                    inner_frozen = frozenset(inner_targets) if inner_targets else _EMPTY_FROZENSET
+                    for cond in comp.ifs:
+                        self._scan_expr(cond, child, inner_frozen)
+                self._scan_expr(
+                    cur.elt,
+                    child,
+                    frozenset(inner_targets) if inner_targets else _EMPTY_FROZENSET,
+                )
+                continue
+            if cur_type is listcomp_cls or cur_type is setcomp_cls or cur_type is dictcomp_cls:
+                local_targets = set(comp_targets)
+                for comp in cur.generators:
+                    local_frozen = frozenset(local_targets) if local_targets else _EMPTY_FROZENSET
+                    self._scan_expr(comp.iter, scope, local_frozen)
+                    local_targets.update(_iter_target_names(comp.target))
+                    local_frozen = frozenset(local_targets) if local_targets else _EMPTY_FROZENSET
+                    for cond in comp.ifs:
+                        self._scan_expr(cond, scope, local_frozen)
+                local_frozen = frozenset(local_targets) if local_targets else _EMPTY_FROZENSET
+                if cur_type is dictcomp_cls:
+                    self._scan_expr(cur.key, scope, local_frozen)
+                    self._scan_expr(cur.value, scope, local_frozen)
+                else:
+                    self._scan_expr(cur.elt, scope, local_frozen)
+                continue
+            if cur_type is yield_cls or cur_type is yieldfrom_cls:
+                scope.is_generator = True
+                if cur.value is not None:
+                    stack_append(cur.value)
+                continue
+            children = list(_ITER_CHILD_NODES(cur))
+            if children:
+                stack_extend(reversed(children))
 
     def _scan_stmt_list(
         self,
         stmts: Sequence[ast.stmt],
         scope: BoundScope,
-        *,
-        comp_targets: FrozenSet[str],
+        comp_targets: FrozenSet[str] = _EMPTY_FROZENSET,
     ) -> None:
+        if not stmts:
+            return
         skipped = shadowed_overload_indices(
             stmts, scope.typing_module_names, scope.typing_overload_names
         )
+        if not skipped:
+            for stmt in stmts:
+                self._scan_stmt(stmt, scope, comp_targets)
+            return
         for idx, stmt in enumerate(stmts):
             if idx in skipped:
                 continue
-            self._scan_stmt(stmt, scope, comp_targets=comp_targets)
+            self._scan_stmt(stmt, scope, comp_targets)
 
     def _scan_stmt(
         self,
         stmt: ast.stmt,
         scope: BoundScope,
-        *,
-        comp_targets: FrozenSet[str],
+        comp_targets: FrozenSet[str] = _EMPTY_FROZENSET,
     ) -> None:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        stmt_type = type(stmt)
+        if stmt_type is _Expr:
+            self._scan_expr(stmt.value, scope, comp_targets)
+            return
+
+        if stmt_type is _Assign:
+            self._scan_expr(stmt.value, scope, comp_targets)
+            for target in stmt.targets:
+                self._scan_target(target, scope, comp_targets)
+            return
+
+        if stmt_type is _Return:
+            if stmt.value is not None:
+                self._scan_expr(stmt.value, scope, comp_targets)
+            return
+
+        if stmt_type is _If:
+            cur_if: Optional[ast.If] = stmt
+            while cur_if is not None:
+                tc_val = self._type_checking_constant(cur_if.test, scope)
+                if tc_val is not None:
+                    chosen = cur_if.body if tc_val else cur_if.orelse
+                    if len(chosen) == 1 and type(chosen[0]) is _If:
+                        cur_if = chosen[0]
+                        continue
+                    self._scan_stmt_list(chosen, scope, comp_targets)
+                    return
+                self._scan_expr(cur_if.test, scope, comp_targets)
+                self._cf_depth += 1
+                try:
+                    self._scan_stmt_list(cur_if.body, scope, comp_targets)
+                finally:
+                    self._cf_depth -= 1
+                if len(cur_if.orelse) == 1 and type(cur_if.orelse[0]) is _If:
+                    cur_if = cur_if.orelse[0]
+                    continue
+                self._cf_depth += 1
+                try:
+                    self._scan_stmt_list(cur_if.orelse, scope, comp_targets)
+                finally:
+                    self._cf_depth -= 1
+                return
+            return
+
+        if stmt_type is _FunctionDef or stmt_type is _AsyncFunctionDef:
             scope.bound_names.add(stmt.name)
             self._record_module_write(scope, stmt.name)
-            descriptor_names = {"classmethod", "staticmethod", "property"}
-            accessor_attrs = {"getter", "setter", "deleter"}
-            all_descriptor_decorators = bool(stmt.decorator_list) and all(
-                (isinstance(d, ast.Name) and d.id in descriptor_names)
-                or (isinstance(d, ast.Attribute) and d.attr in accessor_attrs)
-                for d in stmt.decorator_list
-            )
-            for dec in stmt.decorator_list:
-                self._scan_expr(
-                    dec,
-                    scope,
-                    comp_targets=comp_targets,
-                    in_bare_descriptor_decorator=(
-                        all_descriptor_decorators
-                        and isinstance(dec, ast.Name)
-                        and dec.id in descriptor_names
-                    ),
+            decs = stmt.decorator_list
+            is_staticmethod = False
+            is_classmethod = False
+            is_property_getter = False
+            is_getter = is_setter = is_deleter = False
+            is_overload = False
+            base_qual = f"{scope.qualname}.{stmt.name}"
+            if decs:
+                desc_names = _DESCRIPTOR_NAMES
+                acc_attrs = _ACCESSOR_ATTRS
+                ovl_names = scope.typing_overload_names
+                mod_names = scope.typing_module_names
+                has_non_descriptor_decorator = False
+                saw_staticmethod = False
+                saw_classmethod = False
+                saw_property = False
+                saw_accessor = False
+                for dec in decs:
+                    dec_type = type(dec)
+                    if dec_type is _Name:
+                        did = dec.id
+                        if did in desc_names:
+                            if did == "staticmethod":
+                                saw_staticmethod = True
+                            elif did == "classmethod":
+                                saw_classmethod = True
+                            else:
+                                saw_property = True
+                        else:
+                            has_non_descriptor_decorator = True
+                        if did in ovl_names:
+                            is_overload = True
+                    elif dec_type is _Attribute:
+                        dattr = dec.attr
+                        if dattr in acc_attrs:
+                            if not saw_accessor:
+                                saw_accessor = True
+                                base_qual = f"{base_qual}.{dattr}"
+                                if dattr == "getter":
+                                    is_getter = True
+                                elif dattr == "setter":
+                                    is_setter = True
+                                else:
+                                    is_deleter = True
+                        else:
+                            has_non_descriptor_decorator = True
+                        if dattr == "overload" and type(dec.value) is _Name:
+                            if dec.value.id in mod_names:
+                                is_overload = True
+                    else:
+                        has_non_descriptor_decorator = True
+                all_desc = not has_non_descriptor_decorator
+                for dec in decs:
+                    self._scan_expr(
+                        dec,
+                        scope,
+                        comp_targets,
+                        all_desc and type(dec) is _Name and dec.id in desc_names,
+                    )
+                if all_desc:
+                    is_staticmethod = saw_staticmethod
+                    is_classmethod = saw_classmethod
+                    is_property_getter = is_getter or saw_property
+                else:
+                    is_property_getter = is_getter
+            if not is_classmethod and (
+                scope.kind == "class"
+                and stmt.name in {"__class_getitem__", "__init_subclass__"}
+                and not (
+                    decs
+                    and any(
+                        not (
+                            (type(d) is _Name and d.id in _DESCRIPTOR_NAMES)
+                            or (type(d) is _Attribute and d.attr in _ACCESSOR_ATTRS)
+                        )
+                        for d in decs
+                    )
                 )
-            for default_expr in stmt.args.defaults:
-                self._scan_expr(default_expr, scope, comp_targets=comp_targets)
-            for kw_default in stmt.args.kw_defaults:
-                self._scan_expr(kw_default, scope, comp_targets=comp_targets)
-            for arg in (
-                list(stmt.args.posonlyargs)
-                + list(stmt.args.args)
-                + list(stmt.args.kwonlyargs)
-                + ([stmt.args.vararg] if stmt.args.vararg else [])
-                + ([stmt.args.kwarg] if stmt.args.kwarg else [])
             ):
-                if getattr(arg, "annotation", None) is not None:
-                    self._scan_expr(arg.annotation, scope, comp_targets=comp_targets)
+                is_classmethod = True
+
+            s_args = stmt.args
+            for default_expr in s_args.defaults:
+                self._scan_expr(default_expr, scope, comp_targets)
+            for kw_default in s_args.kw_defaults:
+                if kw_default is not None:
+                    self._scan_expr(kw_default, scope, comp_targets)
+            all_args: List[ast.arg] = []
+            if s_args.posonlyargs:
+                all_args.extend(s_args.posonlyargs)
+            if s_args.args:
+                all_args.extend(s_args.args)
+            if s_args.kwonlyargs:
+                all_args.extend(s_args.kwonlyargs)
+            if s_args.vararg is not None:
+                all_args.append(s_args.vararg)
+            if s_args.kwarg is not None:
+                all_args.append(s_args.kwarg)
+            param_annotation_texts: Dict[str, str] = {}
+            for arg in all_args:
+                ann = arg.annotation
+                if ann is not None:
+                    self._scan_expr(ann, scope, comp_targets)
+                    ann_text = safe_unparse(ann)
+                    if ann_text is not None:
+                        param_annotation_texts[arg.arg] = ann_text
             if stmt.returns is not None:
-                self._scan_expr(stmt.returns, scope, comp_targets=comp_targets)
+                self._scan_expr(stmt.returns, scope, comp_targets)
 
             type_params = getattr(stmt, "type_params", ()) or ()
             tp_names: List[str] = []
             for tp in type_params:
                 tp_names.append(tp.name)
                 if getattr(tp, "bound", None) is not None:
-                    self._scan_expr(tp.bound, scope, comp_targets=comp_targets)
+                    self._scan_expr(tp.bound, scope, comp_targets)
                 if getattr(tp, "default_value", None) is not None:
-                    self._scan_expr(tp.default_value, scope, comp_targets=comp_targets)
+                    self._scan_expr(tp.default_value, scope, comp_targets)
 
-            base_qual = f"{scope.qualname}.{stmt.name}"
-            is_getter = is_setter = is_deleter = False
-            for dec in stmt.decorator_list:
-                if isinstance(dec, ast.Attribute) and dec.attr in {"setter", "getter", "deleter"}:
-                    base_qual = f"{base_qual}.{dec.attr}"
-                    if dec.attr == "getter":
-                        is_getter = True
-                    elif dec.attr == "setter":
-                        is_setter = True
-                    elif dec.attr == "deleter":
-                        is_deleter = True
-                    break
             qual = self._unique_qualname(base_qual)
-            arg_names, param_kinds = _extract_param_specs(stmt.args)
-            param_annotation_texts: Dict[str, str] = {}
-            for arg in (
-                list(stmt.args.posonlyargs)
-                + list(stmt.args.args)
-                + list(stmt.args.kwonlyargs)
-                + ([stmt.args.vararg] if stmt.args.vararg else [])
-                + ([stmt.args.kwarg] if stmt.args.kwarg else [])
-            ):
-                if getattr(arg, "annotation", None) is not None:
-                    ann_text = safe_unparse(arg.annotation)
-                    if ann_text is not None:
-                        param_annotation_texts[arg.arg] = ann_text
-            return_annotation_text = safe_unparse(stmt.returns)
+            arg_names, param_kinds = _extract_param_specs(s_args)
+            return_annotation_text = (
+                safe_unparse(stmt.returns) if stmt.returns is not None else None
+            )
             is_stub_body = is_stub_body_stmts(stmt.body)
-            has_non_descriptor_decorator = any(
-                not (
-                    isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod", "property"}
-                )
-                and not (isinstance(d, ast.Attribute) and d.attr in {"getter", "setter", "deleter"})
-                for d in stmt.decorator_list
-            )
-            is_staticmethod = not has_non_descriptor_decorator and any(
-                isinstance(d, ast.Name) and d.id == "staticmethod" for d in stmt.decorator_list
-            )
-            is_classmethod = not has_non_descriptor_decorator and (
-                any(isinstance(d, ast.Name) and d.id == "classmethod" for d in stmt.decorator_list)
-                or (
-                    scope.kind == "class"
-                    and stmt.name in {"__class_getitem__", "__init_subclass__"}
-                )
-            )
-            is_property_getter = is_getter or (
-                not has_non_descriptor_decorator
-                and any(isinstance(d, ast.Name) and d.id == "property" for d in stmt.decorator_list)
-            )
-            is_overload = any(
-                (isinstance(d, ast.Name) and d.id in scope.typing_overload_names)
-                or (
-                    isinstance(d, ast.Attribute)
-                    and d.attr == "overload"
-                    and isinstance(d.value, ast.Name)
-                    and d.value.id in scope.typing_module_names
-                )
-                for d in stmt.decorator_list
-            )
             child = BoundScope(
                 node=stmt,
                 qualname=qual,
@@ -889,11 +1280,11 @@ class _ScopeBinder:
                 kind="function",
                 span=SourceSpan.from_node(stmt, filename=self.filename, qualname=qual),
                 parent=scope,
-                docstring=ast.get_docstring(stmt),
+                docstring=ast.get_docstring(stmt) if _has_docstring_candidate(stmt.body) else None,
                 arg_names=arg_names,
                 param_kinds=param_kinds,
-                type_param_names=tuple(tp_names),
-                is_async=isinstance(stmt, ast.AsyncFunctionDef),
+                type_param_names=tuple(tp_names) if tp_names else (),
+                is_async=stmt_type is _AsyncFunctionDef,
                 is_method=scope.kind == "class",
                 is_staticmethod=is_staticmethod,
                 is_classmethod=is_classmethod,
@@ -904,38 +1295,53 @@ class _ScopeBinder:
                 is_stub_body=is_stub_body,
                 param_annotation_texts=param_annotation_texts,
                 return_annotation_text=return_annotation_text,
-                decorator_labels=tuple(safe_unparse(d) or "" for d in stmt.decorator_list),
-                typing_module_names=set(scope.typing_module_names),
-                typing_overload_names=set(scope.typing_overload_names),
-                type_checking_names=set(scope.type_checking_names),
-                typing_base_names=set(scope.typing_base_names),
-                typing_namedtuple_names=set(scope.typing_namedtuple_names),
-                typing_typeddict_names=set(scope.typing_typeddict_names),
-                typing_protocol_names=set(scope.typing_protocol_names),
+                decorator_labels=(tuple(safe_unparse(d) or "" for d in decs) if decs else ()),
+                typing_module_names=(
+                    scope.typing_module_names.copy() if scope.typing_module_names else set()
+                ),
+                typing_overload_names=(
+                    scope.typing_overload_names.copy() if scope.typing_overload_names else set()
+                ),
+                type_checking_names=(
+                    scope.type_checking_names.copy() if scope.type_checking_names else set()
+                ),
+                typing_base_names=(
+                    scope.typing_base_names.copy() if scope.typing_base_names else set()
+                ),
+                typing_namedtuple_names=(
+                    scope.typing_namedtuple_names.copy() if scope.typing_namedtuple_names else set()
+                ),
+                typing_typeddict_names=(
+                    scope.typing_typeddict_names.copy() if scope.typing_typeddict_names else set()
+                ),
+                typing_protocol_names=(
+                    scope.typing_protocol_names.copy() if scope.typing_protocol_names else set()
+                ),
             )
             scope.children.append(child)
             self.node_map[id(stmt)] = child
-            self._scan_stmt_list(stmt.body, child, comp_targets=frozenset())
+            self._scan_stmt_list(stmt.body, child, _EMPTY_FROZENSET)
             return
 
-        if isinstance(stmt, ast.ClassDef):
+        if stmt_type is _ClassDef:
             scope.bound_names.add(stmt.name)
             self._record_module_write(scope, stmt.name)
-            for dec in stmt.decorator_list:
-                self._scan_expr(dec, scope, comp_targets=comp_targets)
+            decs = stmt.decorator_list
+            for dec in decs:
+                self._scan_expr(dec, scope, comp_targets)
             for base in stmt.bases:
-                self._scan_expr(base, scope, comp_targets=comp_targets)
+                self._scan_expr(base, scope, comp_targets)
             for kw in stmt.keywords:
-                self._scan_expr(kw.value, scope, comp_targets=comp_targets)
+                self._scan_expr(kw.value, scope, comp_targets)
 
             type_params = getattr(stmt, "type_params", ()) or ()
             tp_names = []
             for tp in type_params:
                 tp_names.append(tp.name)
                 if getattr(tp, "bound", None) is not None:
-                    self._scan_expr(tp.bound, scope, comp_targets=comp_targets)
+                    self._scan_expr(tp.bound, scope, comp_targets)
                 if getattr(tp, "default_value", None) is not None:
-                    self._scan_expr(tp.default_value, scope, comp_targets=comp_targets)
+                    self._scan_expr(tp.default_value, scope, comp_targets)
 
             qual = self._unique_qualname(f"{scope.qualname}.{stmt.name}")
             raw_base_texts = tuple(
@@ -948,9 +1354,21 @@ class _ScopeBinder:
             is_dc, is_nt, is_td, is_proto, defines_init, fields, match_args = (
                 _extract_class_metadata(
                     stmt,
-                    typing_namedtuple_names=frozenset(scope.typing_namedtuple_names),
-                    typing_typeddict_names=frozenset(scope.typing_typeddict_names),
-                    typing_protocol_names=frozenset(scope.typing_protocol_names),
+                    typing_namedtuple_names=(
+                        frozenset(scope.typing_namedtuple_names)
+                        if scope.typing_namedtuple_names
+                        else _EMPTY_FROZENSET
+                    ),
+                    typing_typeddict_names=(
+                        frozenset(scope.typing_typeddict_names)
+                        if scope.typing_typeddict_names
+                        else _EMPTY_FROZENSET
+                    ),
+                    typing_protocol_names=(
+                        frozenset(scope.typing_protocol_names)
+                        if scope.typing_protocol_names
+                        else _EMPTY_FROZENSET
+                    ),
                 )
             )
             child = BoundScope(
@@ -960,8 +1378,8 @@ class _ScopeBinder:
                 kind="class",
                 span=SourceSpan.from_node(stmt, filename=self.filename, qualname=qual),
                 parent=scope,
-                docstring=ast.get_docstring(stmt),
-                type_param_names=tuple(tp_names),
+                docstring=ast.get_docstring(stmt) if _has_docstring_candidate(stmt.body) else None,
+                type_param_names=tuple(tp_names) if tp_names else (),
                 definitely_declared_names=set(_compute_definitely_declared_names(stmt.body)),
                 is_dataclass=is_dc,
                 is_namedtuple=is_nt,
@@ -972,29 +1390,43 @@ class _ScopeBinder:
                 match_args=match_args,
                 raw_base_texts=raw_base_texts,
                 metaclass_text=metaclass_text,
-                decorator_labels=tuple(safe_unparse(d) or "" for d in stmt.decorator_list),
-                typing_module_names=set(scope.typing_module_names),
-                typing_overload_names=set(scope.typing_overload_names),
-                type_checking_names=set(scope.type_checking_names),
-                typing_base_names=set(scope.typing_base_names),
-                typing_namedtuple_names=set(scope.typing_namedtuple_names),
-                typing_typeddict_names=set(scope.typing_typeddict_names),
-                typing_protocol_names=set(scope.typing_protocol_names),
+                decorator_labels=(tuple(safe_unparse(d) or "" for d in decs) if decs else ()),
+                typing_module_names=(
+                    scope.typing_module_names.copy() if scope.typing_module_names else set()
+                ),
+                typing_overload_names=(
+                    scope.typing_overload_names.copy() if scope.typing_overload_names else set()
+                ),
+                type_checking_names=(
+                    scope.type_checking_names.copy() if scope.type_checking_names else set()
+                ),
+                typing_base_names=(
+                    scope.typing_base_names.copy() if scope.typing_base_names else set()
+                ),
+                typing_namedtuple_names=(
+                    scope.typing_namedtuple_names.copy() if scope.typing_namedtuple_names else set()
+                ),
+                typing_typeddict_names=(
+                    scope.typing_typeddict_names.copy() if scope.typing_typeddict_names else set()
+                ),
+                typing_protocol_names=(
+                    scope.typing_protocol_names.copy() if scope.typing_protocol_names else set()
+                ),
             )
             scope.children.append(child)
             self.node_map[id(stmt)] = child
-            self._scan_stmt_list(stmt.body, child, comp_targets=frozenset())
+            self._scan_stmt_list(stmt.body, child, _EMPTY_FROZENSET)
             return
 
-        if isinstance(stmt, ast.Global):
+        if stmt_type is _Global:
             scope.globals.update(stmt.names)
             return
 
-        if isinstance(stmt, ast.Nonlocal):
+        if stmt_type is _Nonlocal:
             scope.nonlocals.update(stmt.names)
             return
 
-        if isinstance(stmt, ast.Import):
+        if stmt_type is _Import:
             for alias in stmt.names:
                 if alias.asname:
                     bound = alias.asname
@@ -1002,11 +1434,11 @@ class _ScopeBinder:
                     bound = alias.name.split(".", 1)[0]
                 scope.bound_names.add(bound)
                 self._record_module_write(scope, bound)
-                if alias.name in ("typing", "typing_extensions") and "." not in alias.name:
+                if alias.name in _TYPING_MODULES:
                     scope.typing_module_names.add(alias.asname or alias.name)
             return
 
-        if isinstance(stmt, ast.ImportFrom):
+        if stmt_type is _ImportFrom:
             for alias in stmt.names:
                 if alias.name == "*":
                     scope.has_star_import = True
@@ -1014,7 +1446,7 @@ class _ScopeBinder:
                     bound = alias.asname or alias.name
                     scope.bound_names.add(bound)
                     self._record_module_write(scope, bound)
-                if stmt.level == 0 and stmt.module in ("typing", "typing_extensions"):
+                if stmt.level == 0 and stmt.module in _TYPING_MODULES:
                     bound = alias.asname or alias.name
                     if alias.name == "TYPE_CHECKING":
                         scope.type_checking_names.add(bound)
@@ -1037,131 +1469,97 @@ class _ScopeBinder:
                         scope.typing_protocol_names.add("Protocol")
             return
 
-        if isinstance(stmt, ast.Assign):
-            self._scan_expr(stmt.value, scope, comp_targets=comp_targets)
-            for target in stmt.targets:
-                self._scan_target(target, scope, comp_targets=comp_targets)
-            return
-
-        if isinstance(stmt, ast.AnnAssign):
+        if stmt_type is _AnnAssign:
             if stmt.value is not None:
-                self._scan_expr(stmt.value, scope, comp_targets=comp_targets)
-            self._scan_expr(stmt.annotation, scope, comp_targets=comp_targets)
-            if isinstance(stmt.target, ast.Name):
+                self._scan_expr(stmt.value, scope, comp_targets)
+            self._scan_expr(stmt.annotation, scope, comp_targets)
+            if type(stmt.target) is _Name:
                 scope.bound_names.add(stmt.target.id)
                 if stmt.value is not None:
                     self._record_module_write(scope, stmt.target.id)
             else:
-                self._scan_target(stmt.target, scope, comp_targets=comp_targets)
+                self._scan_target(stmt.target, scope, comp_targets)
             return
 
-        if isinstance(stmt, ast.AugAssign):
-            if isinstance(stmt.target, ast.Name):
+        if stmt_type is _AugAssign:
+            if type(stmt.target) is _Name:
                 scope.loaded_names.add(stmt.target.id)
                 scope.non_descriptor_loaded_names.add(stmt.target.id)
                 scope.bound_names.add(stmt.target.id)
                 self._record_module_write(scope, stmt.target.id)
             else:
-                self._scan_target(stmt.target, scope, comp_targets=comp_targets)
-            self._scan_expr(stmt.value, scope, comp_targets=comp_targets)
+                self._scan_target(stmt.target, scope, comp_targets)
+            self._scan_expr(stmt.value, scope, comp_targets)
             return
 
-        if hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias):
+        if _TypeAlias is not None and stmt_type is _TypeAlias:
             scope.bound_names.add(stmt.name.id)
             self._record_module_write(scope, stmt.name.id)
             for tp in getattr(stmt, "type_params", ()) or ():
                 if getattr(tp, "bound", None) is not None:
-                    self._scan_expr(tp.bound, scope, comp_targets=comp_targets)
+                    self._scan_expr(tp.bound, scope, comp_targets)
                 if getattr(tp, "default_value", None) is not None:
-                    self._scan_expr(tp.default_value, scope, comp_targets=comp_targets)
-            self._scan_expr(stmt.value, scope, comp_targets=comp_targets)
+                    self._scan_expr(tp.default_value, scope, comp_targets)
+            self._scan_expr(stmt.value, scope, comp_targets)
             return
 
-        if isinstance(stmt, ast.Delete):
+        if stmt_type is _Delete:
             for target in stmt.targets:
-                self._scan_target(target, scope, comp_targets=comp_targets)
+                self._scan_target(target, scope, comp_targets)
             return
 
-        if isinstance(stmt, (ast.For, ast.AsyncFor)):
-            self._scan_expr(stmt.iter, scope, comp_targets=comp_targets)
+        if stmt_type is _For or stmt_type is _AsyncFor:
+            self._scan_expr(stmt.iter, scope, comp_targets)
             self._cf_depth += 1
             try:
-                self._scan_target(stmt.target, scope, comp_targets=comp_targets)
-                self._scan_stmt_list(stmt.body, scope, comp_targets=comp_targets)
-                self._scan_stmt_list(stmt.orelse, scope, comp_targets=comp_targets)
+                self._scan_target(stmt.target, scope, comp_targets)
+                self._scan_stmt_list(stmt.body, scope, comp_targets)
+                self._scan_stmt_list(stmt.orelse, scope, comp_targets)
             finally:
                 self._cf_depth -= 1
             return
 
-        if isinstance(stmt, ast.While):
-            self._scan_expr(stmt.test, scope, comp_targets=comp_targets)
+        if stmt_type is _While:
+            self._scan_expr(stmt.test, scope, comp_targets)
             self._cf_depth += 1
             try:
-                self._scan_stmt_list(stmt.body, scope, comp_targets=comp_targets)
-                self._scan_stmt_list(stmt.orelse, scope, comp_targets=comp_targets)
+                self._scan_stmt_list(stmt.body, scope, comp_targets)
+                self._scan_stmt_list(stmt.orelse, scope, comp_targets)
             finally:
                 self._cf_depth -= 1
             return
 
-        if isinstance(stmt, ast.If):
-            cur_if: Optional[ast.If] = stmt
-            while cur_if is not None:
-                tc_val = self._type_checking_constant(cur_if.test, scope)
-                if tc_val is not None:
-                    chosen = cur_if.body if tc_val else cur_if.orelse
-                    if len(chosen) == 1 and isinstance(chosen[0], ast.If):
-                        cur_if = chosen[0]
-                        continue
-                    self._scan_stmt_list(chosen, scope, comp_targets=comp_targets)
-                    return
-                self._scan_expr(cur_if.test, scope, comp_targets=comp_targets)
-                self._cf_depth += 1
-                try:
-                    self._scan_stmt_list(cur_if.body, scope, comp_targets=comp_targets)
-                finally:
-                    self._cf_depth -= 1
-                if len(cur_if.orelse) == 1 and isinstance(cur_if.orelse[0], ast.If):
-                    cur_if = cur_if.orelse[0]
-                    continue
-                self._cf_depth += 1
-                try:
-                    self._scan_stmt_list(cur_if.orelse, scope, comp_targets=comp_targets)
-                finally:
-                    self._cf_depth -= 1
-                return
-            return
-
-        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        if stmt_type is _With or stmt_type is _AsyncWith:
             for item in stmt.items:
-                self._scan_expr(item.context_expr, scope, comp_targets=comp_targets)
+                self._scan_expr(item.context_expr, scope, comp_targets)
                 if item.optional_vars is not None:
-                    self._scan_target(item.optional_vars, scope, comp_targets=comp_targets)
+                    self._scan_target(item.optional_vars, scope, comp_targets)
             self._cf_depth += 1
             try:
-                self._scan_stmt_list(stmt.body, scope, comp_targets=comp_targets)
+                self._scan_stmt_list(stmt.body, scope, comp_targets)
             finally:
                 self._cf_depth -= 1
             return
 
-        if isinstance(stmt, (ast.Try, ast.TryStar)):
+        if stmt_type is _Try or stmt_type is _TryStar:
             self._cf_depth += 1
             try:
-                self._scan_stmt_list(stmt.body, scope, comp_targets=comp_targets)
+                self._scan_stmt_list(stmt.body, scope, comp_targets)
                 for handler in stmt.handlers:
                     if handler.type is not None:
-                        self._scan_expr(handler.type, scope, comp_targets=comp_targets)
+                        self._scan_expr(handler.type, scope, comp_targets)
                     if handler.name:
                         scope.bound_names.add(handler.name)
                         self._record_module_write(scope, handler.name)
-                    self._scan_stmt_list(handler.body, scope, comp_targets=comp_targets)
-                self._scan_stmt_list(stmt.orelse, scope, comp_targets=comp_targets)
-                self._scan_stmt_list(stmt.finalbody, scope, comp_targets=comp_targets)
+                    self._scan_stmt_list(handler.body, scope, comp_targets)
+                self._scan_stmt_list(stmt.orelse, scope, comp_targets)
+                self._scan_stmt_list(stmt.finalbody, scope, comp_targets)
             finally:
                 self._cf_depth -= 1
             return
 
-        if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
-            self._scan_expr(stmt.subject, scope, comp_targets=comp_targets)
+        if _Match is not None and stmt_type is _Match:
+            self._scan_expr(stmt.subject, scope, comp_targets)
             self._cf_depth += 1
             try:
                 for case in stmt.cases:
@@ -1169,88 +1567,82 @@ class _ScopeBinder:
                     scope.bound_names.update(matched_names)
                     for mname in matched_names:
                         self._record_module_write(scope, mname)
-                    self._scan_match_pattern_exprs(case.pattern, scope, comp_targets=comp_targets)
+                    self._scan_match_pattern_exprs(case.pattern, scope, comp_targets)
                     if case.guard is not None:
-                        self._scan_expr(case.guard, scope, comp_targets=comp_targets)
-                    self._scan_stmt_list(case.body, scope, comp_targets=comp_targets)
+                        self._scan_expr(case.guard, scope, comp_targets)
+                    self._scan_stmt_list(case.body, scope, comp_targets)
             finally:
                 self._cf_depth -= 1
             return
 
-        if isinstance(stmt, ast.Return):
-            self._scan_expr(stmt.value, scope, comp_targets=comp_targets)
+        if stmt_type is _Raise:
+            if stmt.exc is not None:
+                self._scan_expr(stmt.exc, scope, comp_targets)
+            if stmt.cause is not None:
+                self._scan_expr(stmt.cause, scope, comp_targets)
             return
 
-        if isinstance(stmt, ast.Raise):
-            self._scan_expr(stmt.exc, scope, comp_targets=comp_targets)
-            self._scan_expr(stmt.cause, scope, comp_targets=comp_targets)
-            return
-
-        if isinstance(stmt, ast.Assert):
-            self._scan_expr(stmt.test, scope, comp_targets=comp_targets)
-            self._scan_expr(stmt.msg, scope, comp_targets=comp_targets)
-            return
-
-        if isinstance(stmt, ast.Expr):
-            self._scan_expr(stmt.value, scope, comp_targets=comp_targets)
+        if stmt_type is _Assert:
+            self._scan_expr(stmt.test, scope, comp_targets)
+            if stmt.msg is not None:
+                self._scan_expr(stmt.msg, scope, comp_targets)
             return
 
     def _scan_target(
         self,
         target: ast.AST,
         scope: BoundScope,
-        *,
-        comp_targets: FrozenSet[str],
+        comp_targets: FrozenSet[str] = _EMPTY_FROZENSET,
     ) -> None:
-        if isinstance(target, ast.Name):
-            if target.id not in comp_targets:
+        t_type = type(target)
+        if t_type is _Name:
+            if not comp_targets or target.id not in comp_targets:
                 scope.bound_names.add(target.id)
-                if isinstance(target.ctx, ast.Del):
+                if type(target.ctx) is _Del:
                     scope.deleted_names.add(target.id)
                 else:
                     self._record_module_write(scope, target.id)
             return
-        if isinstance(target, (ast.Tuple, ast.List)):
+        if t_type is _Tuple or t_type is _List:
             for elt in target.elts:
-                self._scan_target(elt, scope, comp_targets=comp_targets)
+                self._scan_target(elt, scope, comp_targets)
             return
-        if isinstance(target, ast.Starred):
-            self._scan_target(target.value, scope, comp_targets=comp_targets)
+        if t_type is _Starred:
+            self._scan_target(target.value, scope, comp_targets)
             return
-        if isinstance(target, ast.Attribute):
-            self._scan_expr(target.value, scope, comp_targets=comp_targets)
+        if t_type is _Attribute:
+            self._scan_expr(target.value, scope, comp_targets)
             return
-        if isinstance(target, ast.Subscript):
-            self._scan_expr(target.value, scope, comp_targets=comp_targets)
-            self._scan_expr(target.slice, scope, comp_targets=comp_targets)
+        if t_type is _Subscript:
+            self._scan_expr(target.value, scope, comp_targets)
+            self._scan_expr(target.slice, scope, comp_targets)
             return
 
     def _scan_match_pattern_exprs(
         self,
         pattern: ast.AST,
         scope: BoundScope,
-        *,
-        comp_targets: FrozenSet[str],
+        comp_targets: FrozenSet[str] = _EMPTY_FROZENSET,
     ) -> None:
         if isinstance(pattern, ast.MatchValue):
-            self._scan_expr(pattern.value, scope, comp_targets=comp_targets)
+            self._scan_expr(pattern.value, scope, comp_targets)
         elif isinstance(pattern, ast.MatchClass):
             scope.loaded_names.add("isinstance")
-            self._scan_expr(pattern.cls, scope, comp_targets=comp_targets)
+            self._scan_expr(pattern.cls, scope, comp_targets)
             for p in pattern.patterns:
-                self._scan_match_pattern_exprs(p, scope, comp_targets=comp_targets)
+                self._scan_match_pattern_exprs(p, scope, comp_targets)
             for p in pattern.kwd_patterns:
-                self._scan_match_pattern_exprs(p, scope, comp_targets=comp_targets)
+                self._scan_match_pattern_exprs(p, scope, comp_targets)
         elif isinstance(pattern, ast.MatchMapping):
             for k in pattern.keys:
-                self._scan_expr(k, scope, comp_targets=comp_targets)
+                self._scan_expr(k, scope, comp_targets)
             for p in pattern.patterns:
-                self._scan_match_pattern_exprs(p, scope, comp_targets=comp_targets)
+                self._scan_match_pattern_exprs(p, scope, comp_targets)
         elif isinstance(pattern, (ast.MatchSequence, ast.MatchOr)):
             for p in pattern.patterns:
-                self._scan_match_pattern_exprs(p, scope, comp_targets=comp_targets)
+                self._scan_match_pattern_exprs(p, scope, comp_targets)
         elif isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
-            self._scan_match_pattern_exprs(pattern.pattern, scope, comp_targets=comp_targets)
+            self._scan_match_pattern_exprs(pattern.pattern, scope, comp_targets)
 
     def _finalize_tree(self, root: BoundScope) -> None:
         all_scopes: List[BoundScope] = []

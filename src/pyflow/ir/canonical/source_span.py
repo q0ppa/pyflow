@@ -8,6 +8,8 @@ from typing import Any, Optional, Tuple
 
 __all__ = ["SourceSpan"]
 
+_AST = ast.AST
+
 
 @dataclass(frozen=True, eq=False)
 class SourceSpan:
@@ -68,6 +70,37 @@ class SourceSpan:
         qualname: Optional[str] = None,
     ) -> "SourceSpan":
         """Extract a ``SourceSpan`` from an IR node, ``ast.AST``, or existing span."""
+        if isinstance(node, _AST):
+            lineno = getattr(node, "lineno", 0)
+            if lineno is None:
+                lineno = 0
+            elif type(lineno) is not int:
+                lineno = int(lineno)
+            col_offset = getattr(node, "col_offset", 0)
+            if col_offset is None:
+                col_offset = 0
+            elif type(col_offset) is not int:
+                col_offset = int(col_offset)
+            end_lineno = getattr(node, "end_lineno", lineno)
+            if not end_lineno:
+                end_lineno = lineno
+            elif type(end_lineno) is not int:
+                end_lineno = int(end_lineno)
+            end_col_offset = getattr(node, "end_col_offset", col_offset)
+            if not end_col_offset:
+                end_col_offset = col_offset
+            elif type(end_col_offset) is not int:
+                end_col_offset = int(end_col_offset)
+            return cls(
+                filename=filename if filename is not None else "<unknown>",
+                lineno=lineno,
+                col_offset=col_offset,
+                end_lineno=end_lineno,
+                end_col_offset=end_col_offset,
+                label=label if label is not None else "",
+                qualname=qualname if qualname is not None else "",
+            )
+
         if isinstance(node, cls):
             if filename is None and label is None and qualname is None:
                 return node
@@ -82,14 +115,21 @@ class SourceSpan:
             )
 
         existing = getattr(node, "span", None)
-        if existing is None and hasattr(node, "lexical"):
-            existing = getattr(node.lexical, "span", None)
+        if existing is None:
+            lexical = getattr(node, "lexical", None)
+            if lexical is not None:
+                existing = getattr(lexical, "span", None)
         if isinstance(existing, cls):
-            return cls.from_node(
-                existing,
-                filename=filename,
-                label=label,
-                qualname=qualname,
+            if filename is None and label is None and qualname is None:
+                return existing
+            return cls(
+                filename=filename if filename is not None else existing.filename,
+                lineno=existing.lineno,
+                col_offset=existing.col_offset,
+                end_lineno=existing.end_lineno,
+                end_col_offset=existing.end_col_offset,
+                label=label if label is not None else existing.label,
+                qualname=qualname if qualname is not None else existing.qualname,
             )
 
         resolved_filename = filename
@@ -112,16 +152,14 @@ class SourceSpan:
                 resolved_qualname = ""
 
         ast_node = None
-        if isinstance(node, ast.AST):
-            ast_node = node
-        else:
-            get_ast = getattr(node, "get_ast", None)
-            if callable(get_ast):
-                try:
-                    ast_node = get_ast()
-                except Exception:
-                    ast_node = None
-            call = getattr(node, "call", None)
+        get_ast = getattr(node, "get_ast", None)
+        if callable(get_ast):
+            try:
+                ast_node = get_ast()
+            except Exception:
+                ast_node = None
+        call = getattr(node, "call", None)
+        if call is not None:
             call_func = getattr(call, "func", None)
             if getattr(call_func, "lineno", 0):
                 ast_node = call_func
@@ -132,8 +170,6 @@ class SourceSpan:
         end_col_offset = int(getattr(ast_node, "end_col_offset", col_offset) or col_offset)
         if label is not None:
             resolved_label = label
-        elif isinstance(node, ast.AST):
-            resolved_label = ""
         elif node is not None:
             resolved_label = str(node)
         else:

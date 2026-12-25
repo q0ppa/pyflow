@@ -690,6 +690,9 @@ class _CanonicalArgsView:
     defaults: Tuple[Operand, ...] = ()
 
 
+_EMPTY_ARGS_VIEW = _CanonicalArgsView()
+
+
 @dataclass(frozen=True, eq=False)
 class IRScopeGraph:
     """Complete AST-free BasicBlock SSA representation for one Python scope."""
@@ -804,32 +807,45 @@ class IRScopeGraph:
             and not self.func_meta.is_classmethod
         )
 
-    @property
+    @cached_property
     def args(self) -> _CanonicalArgsView:
         meta = self.func_meta
         if meta is None:
-            return _CanonicalArgsView()
-        posonly = tuple(_CanonicalArg(p.name) for p in meta.params if p.kind == "posonly")
-        pos_or_kw = tuple(_CanonicalArg(p.name) for p in meta.params if p.kind == "pos_or_kw")
-        kwonly = tuple(_CanonicalArg(p.name) for p in meta.params if p.kind == "kwonly")
-        vararg = next((_CanonicalArg(p.name) for p in meta.params if p.kind == "vararg"), None)
-        varkw = next((_CanonicalArg(p.name) for p in meta.params if p.kind == "varkw"), None)
-        defaults = tuple(
-            p.default
-            for p in meta.params
-            if p.kind in ("posonly", "pos_or_kw") and p.has_default and p.default is not None
-        )
-        kw_defaults = tuple(
-            p.default if p.has_default else None for p in meta.params if p.kind == "kwonly"
-        )
+            return _EMPTY_ARGS_VIEW
+        posonly: list[_CanonicalArg] = []
+        pos_or_kw: list[_CanonicalArg] = []
+        kwonly: list[_CanonicalArg] = []
+        vararg: Optional[_CanonicalArg] = None
+        varkw: Optional[_CanonicalArg] = None
+        defaults: list[Operand] = []
+        kw_defaults: list[Optional[Operand]] = []
+        for p in meta.params:
+            kind = p.kind
+            if kind == "posonly":
+                posonly.append(_CanonicalArg(p.name))
+                if p.has_default and p.default is not None:
+                    defaults.append(p.default)
+            elif kind == "pos_or_kw":
+                pos_or_kw.append(_CanonicalArg(p.name))
+                if p.has_default and p.default is not None:
+                    defaults.append(p.default)
+            elif kind == "kwonly":
+                kwonly.append(_CanonicalArg(p.name))
+                kw_defaults.append(p.default if p.has_default else None)
+            elif kind == "vararg":
+                if vararg is None:
+                    vararg = _CanonicalArg(p.name)
+            elif kind == "varkw":
+                if varkw is None:
+                    varkw = _CanonicalArg(p.name)
         return _CanonicalArgsView(
-            posonlyargs=posonly,
-            args=pos_or_kw,
+            posonlyargs=tuple(posonly),
+            args=tuple(pos_or_kw),
             vararg=vararg,
-            kwonlyargs=kwonly,
-            kw_defaults=kw_defaults,
+            kwonlyargs=tuple(kwonly),
+            kw_defaults=tuple(kw_defaults),
             kwarg=varkw,
-            defaults=defaults,
+            defaults=tuple(defaults),
         )
 
     def get_name(self) -> str:
@@ -854,7 +870,8 @@ class IRScopeGraph:
         return set(self.lexical.nonlocals)
 
     def get_cell_vars(self) -> Set[str]:
-        return set(self.lexical.cell_vars)
+        cv = self.lexical.cell_vars
+        return set(cv) if cv else set()
 
     def get_free_vars(self) -> Set[str]:
         return set(self.lexical.free_vars)
