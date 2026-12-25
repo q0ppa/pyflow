@@ -644,6 +644,7 @@ class PointerAnalysis:
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
+        record_semantic_events: bool = True,
         lazy_ir_construction: bool = False,
         framework_stub_paths: Sequence[str | Path] = (),
     ) -> None:
@@ -680,6 +681,7 @@ class PointerAnalysis:
         self._modular_summaries = bool(modular_summaries)
         self._summary_max_iterations = int(summary_max_iterations)
         self._lazy_builtins = bool(lazy_builtins)
+        self._record_semantic_events = bool(record_semantic_events)
         self._entry_file: Path | None = None
         self._project_path: Path | None = None
         self._library_paths: tuple[Path, ...] = ()
@@ -715,6 +717,7 @@ class PointerAnalysis:
         modular_summaries: bool = True,
         summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS,
         lazy_builtins: bool = True,
+        record_semantic_events: bool = True,
         lazy_ir_construction: bool = False,
         framework_stub_paths: Sequence[str | Path] = (),
     ) -> "PointerAnalysis":
@@ -759,6 +762,7 @@ class PointerAnalysis:
             modular_summaries=modular_summaries,
             summary_max_iterations=summary_max_iterations,
             lazy_builtins=lazy_builtins,
+            record_semantic_events=record_semantic_events,
             lazy_ir_construction=lazy_ir_construction,
             framework_stub_paths=framework_stub_paths,
         )
@@ -841,6 +845,7 @@ class PointerAnalysis:
                             "modular_summaries": self._modular_summaries,
                             "summary_max_iterations": self._summary_max_iterations,
                             "lazy_builtins": self._lazy_builtins,
+                            "record_semantic_events": self._record_semantic_events,
                         },
                     }
                 ],

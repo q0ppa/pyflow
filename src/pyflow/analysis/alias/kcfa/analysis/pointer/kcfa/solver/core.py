@@ -2,12 +2,31 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import random
 from collections import defaultdict, deque
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from pyflow.ir.canonical import IRScopeGraph
+from pyflow.ir.canonical import (
+    AllocDict,
+    AllocSequence,
+    AllocSlice,
+    Annotate,
+    AssignConst,
+    Await as CanonicalAwait,
+    Branch as CanonicalBranch,
+    Call as CanonicalCall,
+    ConstOperand,
+    DeleteVar,
+    IRScopeGraph,
+    Jump as CanonicalJump,
+    MakeClass,
+    Reg,
+    SourceSpan,
+    StoreAttr,
+    Yield as CanonicalYield,
+)
 from pyflow.analysis.alias.kcfa.utils.scc import extract_nontrivial_sccs, nuutila_sccs
 
 from ..builtin_handlers import BuiltinSummaryManager
@@ -102,6 +121,129 @@ _INTERNAL_CALL_PREFIXES = (
 )
 
 
+class _DeadGuardedVarsSet(set):
+    """Set tracking pending adds and removals for incremental derived-target indexing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_adds: List[Any] = []
+        self._dirty: bool = False
+
+    def add(self, elem: Any) -> None:
+        if elem not in self:
+            super().add(elem)
+            self._pending_adds.append(elem)
+
+    def discard(self, elem: Any) -> None:
+        if elem in self:
+            super().discard(elem)
+            self._dirty = True
+
+    def remove(self, elem: Any) -> None:
+        super().remove(elem)
+        self._dirty = True
+
+    def pop(self) -> Any:
+        elem = super().pop()
+        self._dirty = True
+        return elem
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._pending_adds.clear()
+            self._dirty = True
+
+    def update(self, *others: Iterable[Any]) -> None:
+        for other in others:
+            for elem in other:
+                self.add(elem)
+
+    def difference_update(self, *others: Iterable[Any]) -> None:
+        before = len(self)
+        super().difference_update(*others)
+        if len(self) != before:
+            self._dirty = True
+
+    def intersection_update(self, *others: Iterable[Any]) -> None:
+        before = len(self)
+        super().intersection_update(*others)
+        if len(self) != before:
+            self._dirty = True
+
+    def symmetric_difference_update(self, other: Iterable[Any]) -> None:
+        super().symmetric_difference_update(other)
+        self._dirty = True
+
+
+def _iter_regs_in_value(value: Any):
+    if isinstance(value, Reg):
+        yield value
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _iter_regs_in_value(item)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, (type, SourceSpan)):
+        for f in dataclasses.fields(value):
+            if f.name == "span":
+                continue
+            yield from _iter_regs_in_value(getattr(value, f.name))
+
+
+def _iter_instr_read_regs(instr: Any):
+    if not dataclasses.is_dataclass(instr):
+        return
+    for f in dataclasses.fields(instr):
+        if f.name in ("target", "span"):
+            continue
+        yield from _iter_regs_in_value(getattr(instr, f.name))
+
+
+def _class_is_trivially_constructible(class_scope: IRScopeGraph) -> bool:
+    """Return True when instantiating ``class_scope()`` cannot execute user code."""
+    if class_scope.lexical.has_dynamic_exec:
+        return False
+    if class_scope.class_meta is not None and (
+        class_scope.class_meta.bases
+        or class_scope.class_meta.keywords
+        or class_scope.class_meta.decorators
+        or class_scope.class_meta.metaclass_text
+    ):
+        return False
+    for block in class_scope.blocks:
+        for instr in block.instrs:
+            if isinstance(instr, (CanonicalCall, CanonicalAwait, CanonicalYield, DeleteVar)):
+                return False
+            if isinstance(instr, MakeClass):
+                return False
+            target = getattr(instr, "target", None)
+            if isinstance(target, Reg) and target.name in (
+                "__new__",
+                "__init__",
+                "__init_subclass__",
+            ):
+                return False
+    return True
+
+
+def _class_body_may_execute_or_read(class_scope: IRScopeGraph, candidates: Set[str]) -> bool:
+    if class_scope.lexical.has_dynamic_exec:
+        return True
+    for block in class_scope.blocks:
+        for instr in block.instrs:
+            if isinstance(instr, (CanonicalCall, CanonicalAwait, CanonicalYield, DeleteVar)):
+                return True
+            if isinstance(instr, MakeClass):
+                return True
+            for reg in _iter_instr_read_regs(instr):
+                if reg.name in candidates:
+                    return True
+        if isinstance(block.terminator, CanonicalBranch):
+            for reg in _iter_regs_in_value(block.terminator.cond):
+                if reg.name in candidates:
+                    return True
+    return False
+
+
 class PointerSolver(_SolverModulesMixin):
     """Minimal k-CFA fixpoint kernel coordinating constraints, PFG, and semantic propagators."""
 
@@ -149,8 +291,6 @@ class PointerSolver(_SolverModulesMixin):
         "_namedtuple_init",
         "_namedtuple_fields",
         "callable",
-        "_namedtuple_init",
-        "_namedtuple_fields",
         "_match_class_attr",
         "super",
         "print",
@@ -200,6 +340,10 @@ class PointerSolver(_SolverModulesMixin):
     for _exception_name in sorted(BUILTIN_EXCEPTION_NAMES):
         if _exception_name not in BUILTIN_FUNCTIONS:
             BUILTIN_FUNCTIONS.append(_exception_name)
+
+    _BUILTIN_FUNCTIONS_SET = frozenset(BUILTIN_FUNCTIONS)
+    _DESCRIPTOR_BUILTINS = ("classmethod", "staticmethod", "property")
+    _DESCRIPTOR_BUILTINS_SET = frozenset(_DESCRIPTOR_BUILTINS)
 
     _IMPLICIT_BUILTINS = frozenset(
         {
@@ -337,51 +481,50 @@ class PointerSolver(_SolverModulesMixin):
             names.update(sub.lexical.non_descriptor_loaded_names)
         return names
 
-    def initialize_builtins(self, scope: "Scope", context: "AbstractContext") -> None:
-        """Initialize builtin function objects in a module-like scope.
+    def _get_module_shadowed_names(self, scope: "Scope") -> Set[str]:
+        canon = self._resolve_canonical_module_graph(scope)
+        if canon is None:
+            return set()
+        cached = self._module_shadowed_names_cache.get(canon)
+        if cached is not None:
+            return cached
+        shadowed = self._compute_unconditionally_shadowed_names(canon)
+        self._module_shadowed_names_cache[canon] = shadowed
+        return shadowed
 
-        Builtins live in their own namespace at runtime.  Injecting them into
-        the module's *own* global bindings merged them with a user binding of
-        the same name (points-to sets are joined, never killed), so
-        ``def open(...)`` or ``os.open`` also resolved to ``builtins.open``.
-        Skip names the module binds itself so that shadowing behaves like
-        Python.
-        """
-        shadowed = self._module_bound_names(scope)
-        referenced: Optional[Set[str]] = None
-        if (
-            getattr(self.config, "lazy_builtins", True)
-            and getattr(scope.stmt, "get_qualname", lambda: "")() != "builtins"
-        ):
-            ast_names = self._module_referenced_names(scope)
-            if ast_names is not None and not (ast_names & {"exec", "eval"}):
-                referenced = ast_names | self._IMPLICIT_BUILTINS
-        for builtin_name in self.BUILTIN_FUNCTIONS:
-            if builtin_name in shadowed:
+    def _inject_builtins(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        builtin_names: Iterable[str],
+        descriptor_names: Iterable[str],
+        shadowed: Set[str],
+    ) -> None:
+        injected = self._injected_builtins_by_scope.setdefault(scope, set())
+        env = self.state._env
+        arena = self.state.arena
+        for builtin_name in builtin_names:
+            if builtin_name in shadowed or builtin_name in injected:
                 continue
-            if referenced is not None and builtin_name not in referenced:
-                continue
+            injected.add(builtin_name)
             builtin_obj = ObjectFactory.create_builtin_function(builtin_name, context)
             builtin_var = Variable(name=builtin_name, kind=VariableKind.GLOBAL)
             ctx_var = self.state.get_variable(scope, context, builtin_var)
+            cur_pts = env.get(ctx_var)
+            if cur_pts is not None and builtin_obj in cur_pts:
+                continue
             self.state._worklist.add(
                 (
                     scope,
                     self.state.normal_node(ctx_var),
-                    PointsToSet.singleton(builtin_obj, arena=self.state.arena),
+                    PointsToSet.singleton(builtin_obj, arena=arena),
                 )
             )
         if getattr(scope.stmt, "get_qualname", lambda: "")() != "_kcfa_descriptors":
-            descriptor_builtins = ("classmethod", "staticmethod", "property")
-            descriptor_refs = (
-                self._module_descriptor_builtin_refs(scope) if referenced is not None else None
-            )
-            needed = [
-                name
-                for name in descriptor_builtins
-                if name not in shadowed and (descriptor_refs is None or name in descriptor_refs)
+            needed_desc = [
+                name for name in descriptor_names if name not in shadowed and name not in injected
             ]
-            if needed:
+            if needed_desc:
                 desc_mod = self.resolve_module_by_name("_kcfa_descriptors")
                 if desc_mod is not None:
                     mod_obj = self.materialize_module(
@@ -389,7 +532,8 @@ class PointerSolver(_SolverModulesMixin):
                     )
                     mod_scope = self.state.get_internal_scope(mod_obj)
                     if mod_scope is not None:
-                        for name in needed:
+                        for name in needed_desc:
+                            injected.add(name)
                             src_var = self.state.get_variable(
                                 mod_scope,
                                 mod_scope.context,
@@ -402,12 +546,214 @@ class PointerSolver(_SolverModulesMixin):
                             )
                             self.state._add_var_points_flow(src_var, dst_var)
 
-    def _module_bound_names(self, scope: "Scope") -> Set[str]:
-        """Return the names bound by a module's top-level statements."""
-        canon = self._resolve_canonical_module_graph(scope)
-        if canon is None:
+    def _ensure_lazy_builtins_for_scope(self, scope: "Scope", ir_stmt: IRScopeGraph) -> None:
+        mod_scope = getattr(scope, "module", None) or scope
+        if mod_scope is None:
+            return
+        if getattr(mod_scope.stmt, "get_qualname", lambda: "")() == "builtins":
+            return
+        lex = ir_stmt.lexical
+        loaded = lex.loaded_names
+        if not loaded and not lex.has_dynamic_exec:
+            return
+        injected = self._injected_builtins_by_scope.get(mod_scope)
+        if lex.has_dynamic_exec or ("exec" in loaded) or ("eval" in loaded):
+            needed = (
+                self._BUILTIN_FUNCTIONS_SET - injected if injected else self._BUILTIN_FUNCTIONS_SET
+            )
+            needed_desc = (
+                self._DESCRIPTOR_BUILTINS_SET - injected
+                if injected
+                else self._DESCRIPTOR_BUILTINS_SET
+            )
+        else:
+            needed = loaded & self._BUILTIN_FUNCTIONS_SET
+            if injected and needed:
+                needed = needed - injected
+            needed_desc = lex.non_descriptor_loaded_names & self._DESCRIPTOR_BUILTINS_SET
+            if injected and needed_desc:
+                needed_desc = needed_desc - injected
+        if not needed and not needed_desc:
+            return
+        shadowed = self._get_module_shadowed_names(mod_scope)
+        self._inject_builtins(mod_scope, mod_scope.context, needed, needed_desc, shadowed)
+
+    def initialize_builtins(self, scope: "Scope", context: "AbstractContext") -> None:
+        """Initialize builtin function objects in a module-like scope.
+
+        Builtins live in their own namespace at runtime.  Injecting them into
+        the module's *own* global bindings merged them with a user binding of
+        the same name (points-to sets are joined, never killed), so
+        ``def open(...)`` or ``os.open`` also resolved to ``builtins.open``.
+        Skip only names the module unconditionally binds before any read, call,
+        or branch so conditional and post-call shadowing remain sound.
+        """
+        shadowed = self._get_module_shadowed_names(scope)
+        referenced: Optional[Set[str]] = None
+        if (
+            getattr(self.config, "lazy_builtins", True)
+            and getattr(scope.stmt, "get_qualname", lambda: "")() != "builtins"
+        ):
+            ast_names = self._module_referenced_names(scope)
+            if ast_names is not None and not (ast_names & {"exec", "eval"}):
+                referenced = ast_names | self._IMPLICIT_BUILTINS
+        builtin_names = (
+            self.BUILTIN_FUNCTIONS
+            if referenced is None
+            else [name for name in self.BUILTIN_FUNCTIONS if name in referenced]
+        )
+        if getattr(scope.stmt, "get_qualname", lambda: "")() != "_kcfa_descriptors":
+            descriptor_refs = (
+                self._module_descriptor_builtin_refs(scope) if referenced is not None else None
+            )
+            descriptor_names = (
+                self._DESCRIPTOR_BUILTINS
+                if descriptor_refs is None
+                else [name for name in self._DESCRIPTOR_BUILTINS if name in descriptor_refs]
+            )
+        else:
+            descriptor_names = ()
+        self._inject_builtins(scope, context, builtin_names, descriptor_names, shadowed)
+
+    _PURE_BUILTIN_CALLS = frozenset(
+        {
+            "iter",
+            "enumerate",
+            "reversed",
+            "zip",
+            "list",
+            "tuple",
+            "dict",
+            "set",
+            "frozenset",
+            "len",
+            "str",
+            "int",
+            "float",
+            "bool",
+            "bytes",
+            "range",
+            "slice",
+            "id",
+            "isinstance",
+            "issubclass",
+            "type",
+            "object",
+        }
+    )
+
+    @classmethod
+    def _compute_unconditionally_shadowed_names(cls, canon: IRScopeGraph) -> Set[str]:
+        """Return names unconditionally bound before any read, call, or branch."""
+        definitely_declared = canon.lexical.definitely_declared_names
+        if not definitely_declared or canon.lexical.has_dynamic_exec:
             return set()
-        return set(canon.lexical.locals | canon.lexical.globals)
+        blocks = {block.block_id: block for block in canon.blocks}
+        subscopes_by_qual = {sub.lexical.qualname: sub for sub in canon.subscopes}
+        bound: Set[str] = set()
+        used_before_bind: Set[str] = set()
+        fresh_literal_regs: Set[Reg] = set()
+        trivial_class_names: Set[str] = set()
+        visited_blocks: Set[Any] = set()
+        block = blocks.get(canon.entry_block)
+        while block is not None and block.block_id not in visited_blocks:
+            visited_blocks.add(block.block_id)
+            for instr in block.instrs:
+                if isinstance(instr, DeleteVar):
+                    bound.discard(instr.name)
+                    trivial_class_names.discard(instr.name)
+                    used_before_bind.add(instr.name)
+                    continue
+                if isinstance(instr, StoreAttr) and isinstance(instr.base, Reg):
+                    trivial_class_names.discard(instr.base.name)
+                for reg in _iter_instr_read_regs(instr):
+                    if reg.name in definitely_declared and reg.name not in bound:
+                        used_before_bind.add(reg.name)
+                if isinstance(instr, (CanonicalAwait, CanonicalYield)):
+                    used_before_bind.update(definitely_declared - bound)
+                elif isinstance(instr, CanonicalCall):
+                    callee = instr.callee
+                    pos_args = instr.pos_args
+                    kw_args = instr.kw_args
+                    is_pure_literal_builtin = (
+                        isinstance(callee, Reg)
+                        and callee.name in cls._PURE_BUILTIN_CALLS
+                        and callee.name not in bound
+                        and all(
+                            isinstance(arg, tuple)
+                            and len(arg) == 2
+                            and not arg[1]
+                            and (
+                                isinstance(arg[0], ConstOperand)
+                                or (isinstance(arg[0], Reg) and arg[0] in fresh_literal_regs)
+                            )
+                            for arg in pos_args
+                        )
+                        and all(
+                            isinstance(arg, tuple)
+                            and len(arg) == 2
+                            and arg[0] is not None
+                            and (
+                                isinstance(arg[1], ConstOperand)
+                                or (isinstance(arg[1], Reg) and arg[1] in fresh_literal_regs)
+                            )
+                            for arg in kw_args
+                        )
+                    )
+                    is_trivial_class_call = (
+                        isinstance(callee, Reg)
+                        and callee.name in trivial_class_names
+                        and not pos_args
+                        and not kw_args
+                    )
+                    if not is_pure_literal_builtin and not is_trivial_class_call:
+                        used_before_bind.update(definitely_declared - bound)
+                        for reg in _iter_instr_read_regs(instr):
+                            trivial_class_names.discard(reg.name)
+                elif isinstance(instr, MakeClass):
+                    cls_sub = subscopes_by_qual.get(instr.scope_qualname)
+                    if cls_sub is None or _class_body_may_execute_or_read(
+                        cls_sub, definitely_declared - bound
+                    ):
+                        used_before_bind.update(definitely_declared - bound)
+                if isinstance(instr, Annotate) and not instr.has_value:
+                    continue
+                target = getattr(instr, "target", None)
+                if isinstance(target, Reg):
+                    if isinstance(instr, (AllocSequence, AllocDict, AllocSlice, AssignConst)):
+                        fresh_literal_regs.add(target)
+                    else:
+                        fresh_literal_regs.discard(target)
+                    if isinstance(instr, MakeClass):
+                        cls_sub = subscopes_by_qual.get(instr.scope_qualname)
+                        if (
+                            cls_sub is not None
+                            and not instr.bases
+                            and not instr.keywords
+                            and not instr.decorators
+                            and _class_is_trivially_constructible(cls_sub)
+                        ):
+                            trivial_class_names.add(target.name)
+                        else:
+                            trivial_class_names.discard(target.name)
+                    else:
+                        trivial_class_names.discard(target.name)
+                    if target.name in definitely_declared and target.name not in used_before_bind:
+                        bound.add(target.name)
+            term = block.terminator
+            if isinstance(term, CanonicalJump):
+                block = blocks.get(term.target)
+                continue
+            if isinstance(term, CanonicalBranch):
+                for reg in _iter_regs_in_value(term.cond):
+                    if reg.name in definitely_declared and reg.name not in bound:
+                        used_before_bind.add(reg.name)
+            break
+        return bound
+
+    def _module_bound_names(self, scope: "Scope") -> Set[str]:
+        """Return names unconditionally bound by a module before use or branching."""
+        return set(self._get_module_shadowed_names(scope))
 
     def _reset(self) -> None:
         facts = self.state.facts
@@ -463,7 +809,8 @@ class PointerSolver(_SolverModulesMixin):
             export_in_summary=False,
             hydrate_in_summary=False,
         )
-        self._dead_guarded_vars = set()
+        self._dead_guarded_vars = _DeadGuardedVarsSet()
+        self._dead_derived_targets: Set[Tuple[Scope, Variable]] = set()
         self._guard_target_sources: Dict[Ctx[Any], Ctx[Any]] = facts.get_or_create_map(
             "solver.guard_target_sources",
             export_in_summary=False,
@@ -515,6 +862,8 @@ class PointerSolver(_SolverModulesMixin):
         self._native_effect_match_cache = {}
         self._native_exhaustive_cache = {}
         self._synced_ssa_scopes = set()
+        self._injected_builtins_by_scope: Dict[Scope, Set[str]] = {}
+        self._module_shadowed_names_cache: Dict[Any, Set[str]] = {}
         self._is_summary_solver: bool = False
         self._shared_module_summaries: Dict[Any, Any] = {}
         self._active_scc: Set[Any] = set()
@@ -530,7 +879,7 @@ class PointerSolver(_SolverModulesMixin):
         self._fallback_rules: Dict[int, list] = defaultdict(list)
         self._scheduled_fallbacks: Set[Tuple[int, Any]] = set()
         self._flushed_fallbacks: Set[Tuple[int, Any]] = set()
-        self._attr_base_names_cache: Dict[str, Set[str]] = {}
+        self._attr_base_names_cache: Dict[Tuple[Scope, Variable], Set[Tuple[Scope, Variable]]] = {}
         self._attr_base_cursors: Dict[Any, int] = {LoadConstraint: 0, AttrReadConstraint: 0}
         self._unresolved_calls: Set[Tuple[Any, Any]] = set()
         self._deferred_summary_calls = self.state.facts.get_or_create_set(
@@ -753,6 +1102,8 @@ class PointerSolver(_SolverModulesMixin):
             self._synced_ssa_scopes.add(ir_stmt)
             for name, live_vars in self.ir_translator.get_ssa_live_variables(ir_stmt).items():
                 self.state.record_ssa_live_variables(ir_stmt, name, live_vars)
+            if getattr(self.config, "lazy_builtins", True) and isinstance(ir_stmt, IRScopeGraph):
+                self._ensure_lazy_builtins_for_scope(scope, ir_stmt)
         if self._custom_processor:
             handled = bool(self.processor.handle_new_constraint(self, scope, constraint))
         else:
@@ -916,43 +1267,55 @@ class PointerSolver(_SolverModulesMixin):
                 self._unresolved_subscripts.discard((sc, c))
         self._subscript_index_cursor = total
 
-    def _super_bound_variable_names(self) -> Set[str]:
-        """Names of variables that hold objects produced by ``super()``."""
-        names: Set[str] = set()
-        if not self.state._super_vars:
-            return names
-        for cvar in self.state._super_vars:
-            name = getattr(getattr(cvar, "content", cvar), "name", None)
-            if name:
-                names.add(name)
-        return names
+    @staticmethod
+    def _scoped_var_key(scope: "Scope", variable: "Variable") -> Tuple["Scope", "Variable"]:
+        if getattr(variable, "kind", None) is VariableKind.GLOBAL:
+            return (getattr(scope, "module", None) or scope, variable)
+        return (scope, variable)
 
-    def _attribute_base_names(self) -> Dict[str, Set[str]]:
-        """Incrementally map each attribute-load target name to loaded base names."""
+    def _super_bound_variable_names(self) -> Set[Tuple["Scope", "Variable"]]:
+        """Scoped ``(scope, variable)`` keys that hold objects produced by ``super()``."""
+        keys: Set[Tuple[Scope, Variable]] = set()
+        if not self.state._super_vars:
+            return keys
+        for cvar in self.state._super_vars:
+            sc = getattr(cvar, "scope", None)
+            var = getattr(cvar, "content", None)
+            if sc is not None and isinstance(var, Variable):
+                keys.add(self._scoped_var_key(sc, var))
+        return keys
+
+    def _attribute_base_names(
+        self,
+    ) -> Dict[Tuple["Scope", "Variable"], Set[Tuple["Scope", "Variable"]]]:
+        """Incrementally map each attribute-load target ``(scope, var)`` to loaded base keys."""
         by_type = self.state.constraints._by_type
+        scoped_key = self._scoped_var_key
         for cls in (LoadConstraint, AttrReadConstraint):
             items = by_type.get(cls, ())
             start = self._attr_base_cursors[cls]
             if start < len(items):
                 cache = self._attr_base_names_cache
-                for _scope, constraint in items[start:]:
+                for sc, constraint in items[start:]:
                     target = getattr(constraint, "target", None)
                     base = getattr(constraint, "base", None)
                     if target is None or base is None:
                         continue
-                    cache.setdefault(target.name, set()).add(base.name)
+                    cache.setdefault(scoped_key(sc, target), set()).add(scoped_key(sc, base))
                 self._attr_base_cursors[cls] = len(items)
         return self._attr_base_names_cache
 
-    @staticmethod
+    @classmethod
     def _is_super_attribute_probe(
+        cls,
+        scope: "Scope",
         constraint: "CallConstraint",
-        super_names: Set[str],
-        attribute_bases: Dict[str, Set[str]],
+        super_vars: Set[Tuple["Scope", "Variable"]],
+        attribute_bases: Dict[Tuple["Scope", "Variable"], Set[Tuple["Scope", "Variable"]]],
     ) -> bool:
         """Whether the callee was loaded from an object produced by ``super()``."""
-        bases = attribute_bases.get(constraint.callee.name)
-        return bool(bases) and bool(bases & super_names)
+        bases = attribute_bases.get(cls._scoped_var_key(scope, constraint.callee))
+        return bool(bases) and bool(bases & super_vars)
 
     def _dead_guarded_derived_targets(
         self, constraints: Optional[Any] = None
@@ -960,36 +1323,72 @@ class PointerSolver(_SolverModulesMixin):
         """Incrementally index variables populated by one-step attribute/copy from dead vars."""
         dead_vars = self._dead_guarded_vars
         if not dead_vars:
+            if self._dead_derived_targets:
+                self._dead_derived_targets.clear()
+            if isinstance(dead_vars, _DeadGuardedVarsSet):
+                dead_vars._dirty = False
+                dead_vars._pending_adds.clear()
             return set()
         get_var = self.state.get_variable
         by_type = self.state.constraints._by_type
         derived_by_source = self._dead_derived_by_source
+        dead_derived_targets = self._dead_derived_targets
 
         attr_reads = by_type.get(AttrReadConstraint, ())
         if self._dead_derived_attr_cursor < len(attr_reads):
             for sc, c in attr_reads[self._dead_derived_attr_cursor :]:
-                derived_by_source[get_var(sc, sc.context, c.base)].add((sc, c.target))
+                src = get_var(sc, sc.context, c.base)
+                pair = (sc, c.target)
+                derived_by_source[src].add(pair)
+                if src in dead_vars:
+                    dead_derived_targets.add(pair)
             self._dead_derived_attr_cursor = len(attr_reads)
 
         copy_constraints = by_type.get(CopyConstraint, ())
         if self._dead_derived_copy_cursor < len(copy_constraints):
             for sc, c in copy_constraints[self._dead_derived_copy_cursor :]:
-                derived_by_source[get_var(sc, sc.context, c.source)].add((sc, c.target))
+                src = get_var(sc, sc.context, c.source)
+                pair = (sc, c.target)
+                derived_by_source[src].add(pair)
+                if src in dead_vars:
+                    dead_derived_targets.add(pair)
             self._dead_derived_copy_cursor = len(copy_constraints)
 
         defs = self.state._constraint_definitions
         if self._dead_derived_def_cursor < len(defs):
             for sc, _ctx, c in defs[self._dead_derived_def_cursor :]:
                 if isinstance(c, CopyConstraint):
-                    derived_by_source[get_var(sc, sc.context, c.source)].add((sc, c.target))
+                    src = get_var(sc, sc.context, c.source)
+                    pair = (sc, c.target)
+                    derived_by_source[src].add(pair)
+                    if src in dead_vars:
+                        dead_derived_targets.add(pair)
             self._dead_derived_def_cursor = len(defs)
 
-        derived: Set[Tuple[Scope, Variable]] = set()
+        if isinstance(dead_vars, _DeadGuardedVarsSet):
+            if dead_vars._dirty:
+                dead_derived_targets.clear()
+                dead_vars._pending_adds.clear()
+                dead_vars._dirty = False
+                for dead_v in dead_vars:
+                    targets = derived_by_source.get(dead_v)
+                    if targets:
+                        dead_derived_targets.update(targets)
+            elif dead_vars._pending_adds:
+                for dead_v in dead_vars._pending_adds:
+                    if dead_v in dead_vars:
+                        targets = derived_by_source.get(dead_v)
+                        if targets:
+                            dead_derived_targets.update(targets)
+                dead_vars._pending_adds.clear()
+            return dead_derived_targets
+
+        dead_derived_targets.clear()
         for dead_v in dead_vars:
             targets = derived_by_source.get(dead_v)
             if targets:
-                derived.update(targets)
-        return derived
+                dead_derived_targets.update(targets)
+        return dead_derived_targets
 
     def _is_guard_pruned_callee(
         self, scope: "Scope", constraint: "CallConstraint", callee: Ctx[Any]
@@ -1031,7 +1430,7 @@ class PointerSolver(_SolverModulesMixin):
             ):
                 continue
             if super_names and self._is_super_attribute_probe(
-                constraint, super_names, attribute_bases
+                scope, constraint, super_names, attribute_bases
             ):
                 continue
             if dead_guarded_vars and (
@@ -1091,60 +1490,74 @@ class PointerSolver(_SolverModulesMixin):
         return self
 
     def __next__(self) -> "PointerAnalysisState":
-        has_work = (
-            not self.state._worklist.empty()
-            or self.state._static_constraints
-            or self.state._pending_call_activations
-            or self.state.dependencies.has_pending()
-        )
-        if not has_work and self._fallback_rules and self._iteration < self.config.max_iterations:
-            # A callback can schedule another fallback without producing an
-            # ordinary delta. Count the batch as work so it cannot terminate
-            # the fixpoint early or bypass the iteration budget.
-            self._iteration += 1
-            self._flush_next_fallback_stratum()
-            return self.state
-        if has_work and self._iteration < self.config.max_iterations:
-            pfg = self.state.pointer_flow_graph
-            if (
-                self.config.enable_cycle_elimination
-                and not self.state._static_constraints
-                and not self.state._pending_call_activations
-                and pfg.should_eliminate_cycles(
-                    min_edges=self.config.cycle_elimination_min_edges,
-                    factor=self.config.cycle_elimination_factor,
-                )
-            ):
-                self._eliminate_pfg_cycles()
-            self._iteration += 1
-            available = []
-            if self.state._static_constraints:
-                available.append("static")
-            if self.state._pending_call_activations:
-                available.append("activation")
-            if self.state.dependencies.has_pending():
-                available.append("dependency")
-            if not self.state._worklist.empty():
-                available.append("dynamic")
-            selected = (
-                self._agenda_random.choice(available)
-                if self.config.worklist_policy == "random"
-                else available[0]
+        state = self.state
+        if self._iteration >= self.config.max_iterations:
+            raise StopIteration
+        has_static = bool(state._static_constraints)
+        has_act = bool(state._pending_call_activations)
+        has_dep = state.dependencies.has_pending()
+        has_dyn = not state._worklist.empty()
+        has_work = has_static or has_act or has_dep or has_dyn
+        if not has_work:
+            if self._fallback_rules:
+                # A callback can schedule another fallback without producing an
+                # ordinary delta. Count the batch as work so it cannot terminate
+                # the fixpoint early or bypass the iteration budget.
+                self._iteration += 1
+                self._flush_next_fallback_stratum()
+                return state
+            raise StopIteration
+        pfg = state.pointer_flow_graph
+        if (
+            self.config.enable_cycle_elimination
+            and not has_static
+            and not has_act
+            and pfg.should_eliminate_cycles(
+                min_edges=self.config.cycle_elimination_min_edges,
+                factor=self.config.cycle_elimination_factor,
             )
-            if selected == "static":
-                scope, ctx, constraint = self.state.pop_static_constraint()
+        ):
+            self._eliminate_pfg_cycles()
+            has_static = bool(state._static_constraints)
+            has_act = bool(state._pending_call_activations)
+            has_dep = state.dependencies.has_pending()
+            has_dyn = not state._worklist.empty()
+        self._iteration += 1
+        if self.config.worklist_policy != "random":
+            if has_static:
+                scope, ctx, constraint = state.pop_static_constraint()
                 return self._apply_static(scope, ctx, constraint)
-            if selected == "activation":
-                scope, callee_ctx, call_c, init_pts = self.state.pop_pending_call_activation()
+            if has_act:
+                scope, callee_ctx, call_c, init_pts = state.pop_pending_call_activation()
                 self._apply_call(scope, callee_ctx, call_c, init_pts)
-                return self.state
-            if selected == "dependency":
-                self.state.dependencies.run_next()
-                return self.state
-            scope, node, pts = self.state._worklist.pop()
+                return state
+            if has_dep:
+                state.dependencies.run_next()
+                return state
+            scope, node, pts = state._worklist.pop()
             return self._apply_dynamic(scope, node, pts)
-
-        raise StopIteration
+        available = []
+        if has_static:
+            available.append("static")
+        if has_act:
+            available.append("activation")
+        if has_dep:
+            available.append("dependency")
+        if has_dyn:
+            available.append("dynamic")
+        selected = self._agenda_random.choice(available)
+        if selected == "static":
+            scope, ctx, constraint = state.pop_static_constraint()
+            return self._apply_static(scope, ctx, constraint)
+        if selected == "activation":
+            scope, callee_ctx, call_c, init_pts = state.pop_pending_call_activation()
+            self._apply_call(scope, callee_ctx, call_c, init_pts)
+            return state
+        if selected == "dependency":
+            state.dependencies.run_next()
+            return state
+        scope, node, pts = state._worklist.pop()
+        return self._apply_dynamic(scope, node, pts)
 
     def _sync_normal_member(
         self,
@@ -1331,7 +1744,7 @@ class PointerSolver(_SolverModulesMixin):
                 visited_nodes = {node}
                 queue_nodes = deque([node])
                 graph = self.state.pointer_flow_graph
-                while queue_nodes and len(downstream_vars) < 32:
+                while queue_nodes:
                     cur = queue_nodes.popleft()
                     for edge in graph.get_succs(cur):
                         tgt = edge.target

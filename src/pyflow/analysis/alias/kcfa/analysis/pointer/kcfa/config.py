@@ -40,6 +40,7 @@ class Config:
         track_pfg_activation: Track PFG edge activation
         export_debug_data: Export debug data to files
         debug_output_dir: Directory for debug output files
+        record_semantic_events: Record load/store/call events for derived analyses
     """
 
     context_policy: str = "2-cfa"
@@ -71,6 +72,7 @@ class Config:
     modular_summaries: bool = True
     summary_max_iterations: int = DEFAULT_SUMMARY_MAX_ITERATIONS
     lazy_builtins: bool = True
+    record_semantic_events: bool = True
     enable_cycle_elimination: bool = True
     cycle_elimination_min_edges: int = 100
     cycle_elimination_factor: float = 1.2
@@ -144,6 +146,7 @@ class Config:
             "modular_summaries": self.modular_summaries,
             "summary_max_iterations": self.summary_max_iterations,
             "lazy_builtins": self.lazy_builtins,
+            "record_semantic_events": self.record_semantic_events,
             "enable_cycle_elimination": self.enable_cycle_elimination,
             "cycle_elimination_min_edges": self.cycle_elimination_min_edges,
             "cycle_elimination_factor": self.cycle_elimination_factor,

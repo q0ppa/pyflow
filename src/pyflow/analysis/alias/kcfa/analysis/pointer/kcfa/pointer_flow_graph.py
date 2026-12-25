@@ -283,6 +283,7 @@ class PointerFlowGraph:
         self.edges = set()
         self._edge_ids: Dict[PointerFlowEdge, str] = {}
         self._redirections: Dict[NormalNode, NormalNode] = {}
+        self._normal_succs: Dict[PointerFlowNode, Set[NormalNode]] = {}
         self._scc_members: Dict[NormalNode, List[NormalNode]] = {}
         self._nodes_with_new_edges: Set[NormalNode] = set()
         self._prev_num_edges: int = 0
@@ -342,15 +343,18 @@ class PointerFlowGraph:
 
     def representative(self, node: PointerFlowNode) -> PointerFlowNode:
         """Read a representative without rewriting parent links during queries."""
-        while node in self._redirections:
-            node = self._redirections[node]
+        redirections = self._redirections
+        if not redirections:
+            return node
+        while node in redirections:
+            node = redirections[node]
         return node
 
     def get_representative(self, node: PointerFlowNode) -> PointerFlowNode:
         """Return the current cycle-collapsed representative for ``node``."""
-        if type(node) is not NormalNode:
-            return node
         redirections = self._redirections
+        if not redirections or type(node) is not NormalNode:
+            return node
         parent = redirections.get(node)
         if parent is None:
             return node
@@ -377,16 +381,9 @@ class PointerFlowGraph:
             return (rep,)
         return (rep, *extra)
 
-    def normal_succs(self, node: PointerFlowNode) -> List[NormalNode]:
+    def normal_succs(self, node: PointerFlowNode) -> Iterable[NormalNode]:
         """Return successors connected via ``NORMAL`` edges to ``NormalNode``s."""
-        edges = self.succs.get(node)
-        if not edges:
-            return []
-        return [
-            edge.target
-            for edge in edges
-            if edge.kind is PointerFlowKind.NORMAL and type(edge.target) is NormalNode
-        ]
+        return self._normal_succs.get(node, ())
 
     def should_eliminate_cycles(self, *, min_edges: int = 100, factor: float = 1.2) -> bool:
         """Return True when new edges warrant an SCC cycle-elimination pass."""
@@ -414,12 +411,14 @@ class PointerFlowGraph:
             pred_set.add(edge)
         self.nodes.add(src)
         self.nodes.add(tgt)
-        if (
-            edge.kind is PointerFlowKind.NORMAL
-            and type(src) is NormalNode
-            and type(tgt) is NormalNode
-        ):
-            self._nodes_with_new_edges.add(src)
+        if edge.kind is PointerFlowKind.NORMAL and type(tgt) is NormalNode:
+            normal_set = self._normal_succs.get(src)
+            if normal_set is None:
+                self._normal_succs[src] = {tgt}
+            else:
+                normal_set.add(tgt)
+            if type(src) is NormalNode:
+                self._nodes_with_new_edges.add(src)
         if self._debug_monitor is not None:
             self._edge_ids[edge] = f"pfg-edge-{len(self._edge_ids)}"
         return True
@@ -441,6 +440,12 @@ class PointerFlowGraph:
             pred_set.discard(edge)
             if not pred_set:
                 del self.preds[tgt]
+        if edge.kind is PointerFlowKind.NORMAL and type(tgt) is NormalNode:
+            normal_set = self._normal_succs.get(src)
+            if normal_set is not None:
+                normal_set.discard(tgt)
+                if not normal_set:
+                    del self._normal_succs[src]
 
     def redirect_node(self, node: NormalNode, rep: NormalNode) -> None:
         """Collapse ``node`` into ``rep``, rewiring edges and preserving invariants."""

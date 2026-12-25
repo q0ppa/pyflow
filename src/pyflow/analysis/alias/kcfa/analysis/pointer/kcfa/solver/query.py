@@ -51,6 +51,46 @@ class SolverQuery(ISolverQuery):
         self._complete = fixpoint_complete and frontend_complete and semantic_complete
         self._statistics_cache: Dict[str, Any] | None = None
         self._completeness_predecessors = None
+        self._completeness_index = None
+        self._completeness_reason_tuple_cache: Dict[int, Tuple[Dict, ...]] = {}
+        self._reason_list: List[Dict] = []
+        self._reason_to_bit: Dict[Any, int] = {}
+
+    def _reason_bit(self, reason: Dict) -> int:
+        try:
+            key = tuple(sorted(reason.items()))
+        except TypeError:
+            key = tuple(sorted((k, repr(v)) for k, v in reason.items()))
+        bit = self._reason_to_bit.get(key)
+        if bit is None:
+            idx = len(self._reason_list)
+            self._reason_list.append(reason)
+            bit = 1 << idx
+            self._reason_to_bit[key] = bit
+        return bit
+
+    def _reasons_mask(self, reasons) -> int:
+        mask = 0
+        for reason in reasons:
+            mask |= self._reason_bit(reason)
+        return mask
+
+    def _mask_to_reasons(self, mask: int) -> Tuple[Dict, ...]:
+        if not mask:
+            return ()
+        cached = self._completeness_reason_tuple_cache.get(mask)
+        if cached is not None:
+            return cached
+        reason_list = self._reason_list
+        out = []
+        remaining = mask
+        while remaining:
+            lsb = remaining & -remaining
+            out.append(reason_list[lsb.bit_length() - 1])
+            remaining ^= lsb
+        result = tuple(out)
+        self._completeness_reason_tuple_cache[mask] = result
+        return result
 
     def points_to(self, var: "Variable") -> "PointsToSet":
         return self._state.get_points_to(var)
@@ -157,56 +197,287 @@ class SolverQuery(ISolverQuery):
         self._completeness_predecessors = predecessors
         return predecessors
 
-    def completeness_for(self, variables, *, scopes=()) -> Tuple[bool, Tuple[Dict, ...]]:
-        """Return completeness for the dataflow region reaching variables."""
-        reasons = list(self._global_incomplete_reasons)
+    def _ensure_completeness_index(self):
+        """Precompute forward reason bitmasks (including object/field gaps) once."""
+        if self._completeness_index is not None:
+            return self._completeness_index
+
+        state = self._state
+        graph = state.pointer_flow_graph
+        rep = graph.representative
+        lookup_var = state.lookup_variable
+        get_pts = state.get_points_to
+        arena = state.arena
+        nn_cache: Dict[Any, Any] = {}
+
+        def rep_var_node(cvar):
+            node = nn_cache.get(cvar)
+            if node is None:
+                node = rep(NormalNode(cvar))
+                nn_cache[cvar] = node
+            return node
+
+        global_mask = self._reasons_mask(self._global_incomplete_reasons)
         if not self._fixpoint_complete:
-            reasons.append(
+            global_mask |= self._reason_bit(
                 {
                     "kind": UnknownKind.SOLVER_BUDGET.value,
                     "message": "solver did not reach a fixed point",
                 }
             )
         if not self._frontend_complete:
-            reasons.append(
+            global_mask |= self._reason_bit(
                 {
                     "kind": UnknownKind.TRANSLATION_ERROR.value,
                     "message": "frontend translation was incomplete",
                 }
             )
 
+        scope_mask: Dict[Any, int] = {}
+        node_mask: Dict[Any, int] = {}
         if not self._incomplete_scopes and not self._incomplete_variables:
-            return not reasons, tuple(reasons)
+            self._completeness_index = (global_mask, scope_mask, node_mask)
+            return self._completeness_index
 
-        graph = self._state.pointer_flow_graph
-        predecessors = self._load_completeness_predecessors()
-        targets = set(variables)
-        reaching = {graph.representative(NormalNode(target)) for target in targets}
-        queue = deque(reaching)
-        while queue:
-            for source in predecessors.get(queue.popleft(), ()):
-                if source not in reaching:
-                    reaching.add(source)
-                    queue.append(source)
+        for sc, sc_reasons in self._incomplete_scopes.items():
+            if sc_reasons:
+                scope_mask[sc] = self._reasons_mask(sc_reasons)
 
-        if self._incomplete_scopes:
-            scopes = set(scopes) | {target.scope for target in targets}
-            for node in self._state._normal_nodes.values():
-                if (
-                    node.var.scope in self._incomplete_scopes
-                    and graph.representative(node) in reaching
-                ):
-                    scopes.add(node.var.scope)
-            for scope, scope_reasons in self._incomplete_scopes.items():
-                if scope in scopes:
-                    reasons.extend(scope_reasons)
+        successors: Dict[Any, set] = defaultdict(set)
+        for source, edges in graph.succs.items():
+            origin = rep(source)
+            succ_bucket = successors[origin]
+            for edge in edges:
+                dst = rep(edge.target)
+                if dst != origin:
+                    succ_bucket.add(dst)
+
+        field_read_bases: Dict[Any, set] = defaultdict(set)
+        receivers: Dict[Any, set] = defaultdict(set)
+        invokes: List[Tuple[Any, Any, Any, Tuple[Any, ...]]] = []
+
+        for scope, context, constraint in state.constraint_definitions:
+            if isinstance(constraint, (LoadConstraint, AttrReadConstraint)):
+                base_var = lookup_var(scope, context, constraint.base)
+                target_var = lookup_var(scope, context, constraint.target)
+                base_node = rep_var_node(base_var)
+                target_node = rep_var_node(target_var)
+                successors[base_node].add(target_node)
+                field_read_bases[base_var].add(target_node)
+                if isinstance(constraint, AttrReadConstraint):
+                    receivers[target_var].add(base_var)
+            elif isinstance(constraint, LoadSubscrConstraint):
+                base_var = lookup_var(scope, context, constraint.base)
+                index_var = lookup_var(scope, context, constraint.index)
+                target_var = lookup_var(scope, context, constraint.target)
+                base_node = rep_var_node(base_var)
+                index_node = rep_var_node(index_var)
+                target_node = rep_var_node(target_var)
+                successors[base_node].add(target_node)
+                successors[index_node].add(target_node)
+                field_read_bases[base_var].add(target_node)
+            elif isinstance(constraint, CallConstraint):
+                callee_var = lookup_var(scope, context, constraint.callee)
+                arg_vars = tuple(
+                    lookup_var(scope, context, v)
+                    for v in (*constraint.args, *(arg for _, arg in constraint.kwargs))
+                )
+                target_var = (
+                    lookup_var(scope, context, constraint.target)
+                    if constraint.target is not None
+                    else None
+                )
+                invokes.append((scope, callee_var, target_var, arg_vars))
+                if target_var is not None:
+                    target_node = rep_var_node(target_var)
+                    callee_node = rep_var_node(callee_var)
+                    successors[callee_node].add(target_node)
+                    if arg_vars and any(
+                        isinstance(
+                            obj, (BuiltinClassObject, BuiltinFunctionObject, BuiltinMethodObject)
+                        )
+                        for obj in get_pts(callee_var)
+                    ):
+                        callee_objs = get_pts(callee_var)
+                        is_getattr = any(
+                            isinstance(obj, BuiltinFunctionObject)
+                            and obj.function_name == "getattr"
+                            for obj in callee_objs
+                        )
+                        for arg_var in arg_vars:
+                            arg_node = rep_var_node(arg_var)
+                            successors[arg_node].add(target_node)
+                        if is_getattr:
+                            field_read_bases[arg_vars[0]].add(target_node)
+            elif isinstance(constraint, AwaitConstraint) and constraint.target is not None:
+                await_node = rep_var_node(lookup_var(scope, context, constraint.awaitable))
+                target_node = rep_var_node(lookup_var(scope, context, constraint.target))
+                successors[await_node].add(target_node)
+
+        var_queue = deque()
+        var_in_queue = set()
+
+        def mark_node(node, add_mask: int) -> None:
+            if not add_mask:
+                return
+            old = node_mask.get(node, 0)
+            new = old | add_mask
+            if new != old:
+                node_mask[node] = new
+                if node not in var_in_queue:
+                    var_in_queue.add(node)
+                    var_queue.append(node)
 
         for source, source_reasons in self._incomplete_variables.items():
-            if graph.representative(NormalNode(source)) in reaching:
-                reasons.extend(source_reasons)
+            if source_reasons:
+                mark_node(rep_var_node(source), self._reasons_mask(source_reasons))
 
-        unique = []
-        for reason in reasons:
-            if reason not in unique:
-                unique.append(reason)
-        return not unique, tuple(unique)
+        if scope_mask:
+            for node in state._normal_nodes.values():
+                sm = scope_mask.get(node.var.scope)
+                if sm:
+                    mark_node(rep(node), sm)
+
+        # Build object-field child adjacency lazily once for object gap propagation.
+        field_cells_by_owner: Dict[Any, List[PointsToSet]] = defaultdict(list)
+        if invokes and field_read_bases:
+            from ..context import Ctx
+            from ..variable import FieldAccess
+
+            for k, pts in state._env.items():
+                if type(k) is Ctx and type(k.content) is FieldAccess and not pts.is_empty():
+                    field_cells_by_owner[k.content.obj].append(pts)
+
+        obj_mask: Dict[Any, int] = {}
+        obj_queue = deque()
+        obj_in_queue = set()
+        gap_obj_bits = 0
+        gap_cm_bits = 0
+        gap_im_bits = 0
+        incomplete_vars = self._incomplete_variables
+        invokes_by_callee: Dict[Any, List[Tuple[Any, Any, Any, Tuple[Any, ...]]]] = defaultdict(
+            list
+        )
+        for inv in invokes:
+            invokes_by_callee[rep_var_node(inv[1])].append(inv)
+        pending_invokes = list(invokes)
+
+        # Filter out implicit_exceptions_unmodeled when propagating object
+        # mutation gaps: an unmodeled implicit exception flowing into a handler
+        # variable cannot mutate unrelated heap objects read elsewhere.
+        non_mutation_mask = 0
+        for idx, reason in enumerate(self._reason_list):
+            if reason.get("kind") == "implicit_exceptions_unmodeled":
+                non_mutation_mask |= 1 << idx
+
+        while True:
+            touched_callees = set()
+            while var_queue:
+                cur = var_queue.popleft()
+                var_in_queue.discard(cur)
+                cur_mask = node_mask[cur]
+                if cur in invokes_by_callee:
+                    touched_callees.add(cur)
+                for dst in successors.get(cur, ()):
+                    old = node_mask.get(dst, 0)
+                    new = old | cur_mask
+                    if new != old:
+                        node_mask[dst] = new
+                        if dst not in var_in_queue:
+                            var_in_queue.add(dst)
+                            var_queue.append(dst)
+
+            if not field_read_bases or not pending_invokes:
+                break
+
+            if touched_callees:
+                for c_node in touched_callees:
+                    pending_invokes.extend(invokes_by_callee[c_node])
+
+            for scope, callee_var, target_var, arg_vars in pending_invokes:
+                callee_node = rep_var_node(callee_var)
+                gap = (
+                    node_mask.get(callee_node, 0) | scope_mask.get(scope, 0)
+                ) & ~non_mutation_mask
+                if target_var is not None:
+                    t_reasons = incomplete_vars.get(target_var)
+                    if t_reasons:
+                        gap |= self._reasons_mask(t_reasons) & ~non_mutation_mask
+                if not gap:
+                    continue
+                recv_vars = receivers.get(callee_var)
+                sources = (*arg_vars, *recv_vars) if recv_vars else arg_vars
+                for src_var in sources:
+                    for obj in get_pts(src_var):
+                        old = obj_mask.get(obj, 0)
+                        new = old | gap
+                        if new != old:
+                            obj_mask[obj] = new
+                            if obj not in obj_in_queue:
+                                obj_in_queue.add(obj)
+                                obj_queue.append(obj)
+            pending_invokes.clear()
+
+            if not obj_queue:
+                break
+
+            new_gap_objs = []
+            while obj_queue:
+                owner = obj_queue.popleft()
+                obj_in_queue.discard(owner)
+                new_gap_objs.append(owner)
+                owner_gap = obj_mask[owner]
+                for child_pts in field_cells_by_owner.get(owner, ()):
+                    for child in child_pts:
+                        old = obj_mask.get(child, 0)
+                        new = old | owner_gap
+                        if new != old:
+                            obj_mask[child] = new
+                            if child not in obj_in_queue:
+                                obj_in_queue.add(child)
+                                obj_queue.append(child)
+
+            if new_gap_objs:
+                new_pts = PointsToSet.from_objects(new_gap_objs, arena=arena)
+                gap_obj_bits |= new_pts.objs_mask
+                gap_cm_bits |= new_pts.classmethods_mask
+                gap_im_bits |= new_pts.instancemethods_mask
+
+            for base_var, target_nodes in field_read_bases.items():
+                pts = get_pts(base_var)
+                if pts.is_empty():
+                    continue
+                if pts.arena is arena and not (
+                    (pts.objs_mask & gap_obj_bits)
+                    | (pts.classmethods_mask & gap_cm_bits)
+                    | (pts.instancemethods_mask & gap_im_bits)
+                ):
+                    continue
+                base_gap = 0
+                for obj in pts:
+                    base_gap |= obj_mask.get(obj, 0)
+                if base_gap:
+                    for tgt in target_nodes:
+                        mark_node(tgt, base_gap)
+
+            if not var_queue:
+                break
+
+        self._completeness_index = (global_mask, scope_mask, node_mask)
+        return self._completeness_index
+
+    def completeness_for(self, variables, *, scopes=()) -> Tuple[bool, Tuple[Dict, ...]]:
+        """Return completeness for the dataflow region reaching variables."""
+        global_mask, scope_mask, node_mask = self._ensure_completeness_index()
+        mask = global_mask
+        if scope_mask or node_mask:
+            rep = self._state.pointer_flow_graph.representative
+            for target in variables:
+                mask |= node_mask.get(rep(NormalNode(target)), 0)
+                t_scope = getattr(target, "scope", None)
+                if t_scope is not None:
+                    mask |= scope_mask.get(t_scope, 0)
+            for scope in scopes:
+                mask |= scope_mask.get(scope, 0)
+        reasons = self._mask_to_reasons(mask)
+        return not reasons, reasons

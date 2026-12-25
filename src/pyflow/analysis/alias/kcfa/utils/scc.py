@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Callable, Dict, Hashable, Iterable, List, Optional, Set, Tuple, TypeVar
 
 T = TypeVar("T", bound=Hashable)
@@ -87,12 +86,20 @@ def extract_nontrivial_sccs(
     node_to_rep: Dict[T, T],
 ) -> List[Tuple[T, List[T]]]:
     """Group visited nodes by representative and return SCCs with >= 2 nodes."""
-    groups: Dict[T, List[T]] = defaultdict(list)
+    groups: Dict[T, List[T]] = {}
     for node, comp_rep in node_to_rep.items():
-        groups[comp_rep].append(node)
+        if node == comp_rep:
+            continue
+        members = groups.get(comp_rep)
+        if members is None:
+            groups[comp_rep] = [comp_rep, node] if node_to_rep.get(comp_rep) == comp_rep else [node]
+        else:
+            members.append(node)
+    if not groups:
+        return []
     result: List[Tuple[T, List[T]]] = []
     for comp_rep in reps_rev_topo:
         members = groups.get(comp_rep)
-        if members and len(members) > 1:
+        if members is not None and len(members) > 1:
             result.append((comp_rep, members))
     return result

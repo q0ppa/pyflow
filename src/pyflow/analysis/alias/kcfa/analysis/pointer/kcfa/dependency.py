@@ -7,12 +7,12 @@ small keyed subscription engine: source growth schedules a callback once, and
 the solver executes callbacks as ordinary fixpoint work.
 """
 
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, Hashable, Iterable
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Dependency:
     key: Hashable
     sources: FrozenSet[Hashable]
@@ -24,9 +24,9 @@ class DependencyManager:
 
     def __init__(self) -> None:
         self._dependencies: Dict[Hashable, Dependency] = {}
-        self._by_source = defaultdict(set)
+        self._by_source: Dict[Hashable, set[Hashable]] = {}
         self._once_callbacks: Dict[Hashable, Callable[[], None]] = {}
-        self._once_by_source: Dict[Hashable, set[Hashable]] = defaultdict(set)
+        self._once_by_source: Dict[Hashable, set[Hashable]] = {}
         self._once_sources: Dict[Hashable, FrozenSet[Hashable]] = {}
         self._fired_once_keys: set[Hashable] = set()
         self._pending = deque()
@@ -41,12 +41,18 @@ class DependencyManager:
         run_initial: bool = False,
     ) -> bool:
         """Register ``callback`` and return whether the key was new."""
-        if key in self._dependencies:
+        dependencies = self._dependencies
+        if key in dependencies:
             return False
-        dependency = Dependency(key, frozenset(sources), callback)
-        self._dependencies[key] = dependency
-        for source in dependency.sources:
-            self._by_source[source].add(key)
+        src_set = sources if type(sources) is frozenset else frozenset(sources)
+        dependencies[key] = Dependency(key, src_set, callback)
+        by_source = self._by_source
+        for source in src_set:
+            bucket = by_source.get(source)
+            if bucket is None:
+                by_source[source] = {key}
+            else:
+                bucket.add(key)
         if run_initial:
             self._schedule(key)
         return True
@@ -62,15 +68,21 @@ class DependencyManager:
         dependency = self._dependencies.get(key)
         if dependency is None:
             return False
-        extra = frozenset(sources) - dependency.sources
+        src_set = sources if type(sources) is frozenset else frozenset(sources)
+        extra = src_set - dependency.sources
         if extra:
             self._dependencies[key] = Dependency(
                 key,
                 dependency.sources | extra,
                 dependency.callback,
             )
+            by_source = self._by_source
             for source in extra:
-                self._by_source[source].add(key)
+                bucket = by_source.get(source)
+                if bucket is None:
+                    by_source[source] = {key}
+                else:
+                    bucket.add(key)
         if schedule:
             self._schedule(key)
         return bool(extra)
@@ -96,32 +108,48 @@ class DependencyManager:
             self._once_callbacks[key] = callback
             self._schedule(key)
             return True
-        src_set = frozenset(sources)
+        src_set = sources if type(sources) is frozenset else frozenset(sources)
         if not src_set:
             return False
         self._once_callbacks[key] = callback
         self._once_sources[key] = src_set
+        once_by_source = self._once_by_source
         for source in src_set:
-            self._once_by_source[source].add(key)
+            bucket = once_by_source.get(source)
+            if bucket is None:
+                once_by_source[source] = {key}
+            else:
+                bucket.add(key)
         return True
 
     def notify_growth(self, source: Hashable) -> None:
-        for key in self._by_source.get(source, ()):
-            self._schedule(key)
+        pending_keys = self._pending_keys
+        pending_append = self._pending.append
+        keys = self._by_source.get(source)
+        if keys:
+            for key in keys:
+                if key not in pending_keys:
+                    pending_keys.add(key)
+                    pending_append(key)
         once_keys = self._once_by_source.pop(source, None)
         if once_keys:
+            once_sources = self._once_sources
+            once_by_source = self._once_by_source
+            fired_once_keys = self._fired_once_keys
             for key in once_keys:
-                src_set = self._once_sources.pop(key, ())
+                src_set = once_sources.pop(key, ())
                 for other_src in src_set:
                     if other_src == source:
                         continue
-                    bucket = self._once_by_source.get(other_src)
+                    bucket = once_by_source.get(other_src)
                     if bucket is not None:
                         bucket.discard(key)
                         if not bucket:
-                            del self._once_by_source[other_src]
-                self._fired_once_keys.add(key)
-                self._schedule(key)
+                            del once_by_source[other_src]
+                fired_once_keys.add(key)
+                if key not in pending_keys:
+                    pending_keys.add(key)
+                    pending_append(key)
 
     def _schedule(self, key: Hashable) -> None:
         if key in self._pending_keys:

@@ -23,24 +23,21 @@ class _SolverModulesMixin:
     def resolve_module_by_name(self, name: str):
         """Return the module IR for dotted ``name``, loading it if necessary."""
         graph = self.state.scope_manager.module_graph
-        existing = None
-        for node in graph.nodes:
-            if node.get_qualname() == name:
-                existing = node
-                break
+        candidate = self.state.scope_manager.get_module(name)
+        existing = candidate if isinstance(candidate, IRModule) else None
         if existing is None:
-            candidate = self.state.scope_manager.get_module(name)
-            if isinstance(candidate, IRModule):
-                existing = candidate
+            for node in graph.nodes:
+                if node.get_qualname() == name:
+                    existing = node
+                    break
         if existing is not None:
-            if existing in self._lazy_expanded_modules or bool(
-                getattr(graph, "succs", {}).get(existing)
-            ):
+            succs = getattr(graph, "succs", None)
+            if existing in self._lazy_expanded_modules or (succs and bool(succs.get(existing))):
                 return existing
-            had_succs = bool(getattr(graph, "succs", {}).get(existing))
+            had_succs = bool(succs and succs.get(existing))
             expanded = self._lazy_load_module(name)
             target_mod = expanded if expanded is not None else existing
-            if not had_succs and bool(getattr(graph, "succs", {}).get(target_mod)):
+            if not had_succs and bool(succs and succs.get(target_mod)):
                 self._refresh_reexpanded_module(target_mod)
             return target_mod
         return self._lazy_load_module(name)
@@ -201,8 +198,11 @@ class _SolverModulesMixin:
     def _get_module_sccs(self):
         graph = self.state.scope_manager.module_graph
         nodes = getattr(graph, "nodes", ()) or ()
-        succs = getattr(graph, "succs", {}) or {}
-        sig = (len(nodes), sum(len(v) for v in succs.values()))
+        edge_count = getattr(graph, "_edge_count", None)
+        if edge_count is None:
+            succs = getattr(graph, "succs", {}) or {}
+            edge_count = sum(len(v) for v in succs.values())
+        sig = (len(nodes), edge_count)
         if self._cached_module_sccs is None or self._cached_module_graph_sig != sig:
             from ..module_analysis import compute_module_sccs
 
@@ -292,7 +292,9 @@ class _SolverModulesMixin:
         normal_nodes = state._normal_nodes
         pfg_succs = state.pointer_flow_graph.succs
         constraints_by_var = state.constraints._by_variable
-        deps_by_source = state.dependencies._by_source
+        dependencies_mgr = state.dependencies
+        deps_by_source = dependencies_mgr._by_source
+        deps_once_by_source = dependencies_mgr._once_by_source
         heap_regs = state._heap.heap
         points_to_rel = state._points_to_rel
 
@@ -359,6 +361,7 @@ class _SolverModulesMixin:
                 and env.keys().isdisjoint(items)
                 and normal_nodes.keys().isdisjoint(items)
                 and (not deps_by_source or deps_by_source.keys().isdisjoint(items))
+                and (not deps_once_by_source or deps_once_by_source.keys().isdisjoint(items))
                 and (not constraints_by_var or constraints_by_var.keys().isdisjoint(items))
             )
             if can_bulk:
@@ -367,13 +370,21 @@ class _SolverModulesMixin:
                     points_to_rel.record_hydrated_batch(items)
                 continue
 
+            env_get = env.get
+            nn_get = normal_nodes.get
+            pfg_succs_get = pfg_succs.get if pfg_succs else None
+            cbv_get = constraints_by_var.get if constraints_by_var else None
+            deps_get = deps_by_source.get if deps_by_source else None
+            once_get = deps_once_by_source.get if deps_once_by_source else None
+            check_super = bool(super_mask and not has_super_vars)
+            notify_proto = is_heap_fields and has_proto_listeners
             for cvar, pts in items.items():
                 if not arena_matches and pts.arena is not arena:
                     pts = pts.rebase(arena)
-                if super_mask and not has_super_vars and (pts.objs_mask & super_mask):
+                if check_super and (pts.objs_mask & super_mask):
                     state._super_vars.add(cvar)
 
-                old_pts = env.get(cvar, empty_pts)
+                old_pts = env_get(cvar, empty_pts)
                 if old_pts is pts:
                     if track_hydrated:
                         points_to_rel.record_hydrated_baseline(cvar, pts)
@@ -387,21 +398,23 @@ class _SolverModulesMixin:
                 if diff.is_empty():
                     continue
 
-                node = normal_nodes.get(cvar)
+                node = nn_get(cvar)
                 if node is None:
-                    has_listeners = bool(constraints_by_var.get(cvar)) or bool(
-                        deps_by_source.get(cvar)
+                    has_listeners = bool(
+                        (cbv_get is not None and cbv_get(cvar))
+                        or (deps_get is not None and deps_get(cvar))
+                        or (once_get is not None and once_get(cvar))
                     )
                 else:
-                    has_listeners = (
-                        bool(pfg_succs.get(node))
-                        or bool(constraints_by_var.get(cvar))
-                        or bool(deps_by_source.get(cvar))
-                        or bool(deps_by_source.get(node))
+                    has_listeners = bool(
+                        (pfg_succs_get is not None and pfg_succs_get(node))
+                        or (cbv_get is not None and cbv_get(cvar))
+                        or (deps_get is not None and (deps_get(cvar) or deps_get(node)))
+                        or (once_get is not None and (once_get(cvar) or once_get(node)))
                     )
                 if not has_listeners and old_pts is empty_pts and node is None:
                     env[cvar] = pts
-                    if is_heap_fields and has_proto_listeners:
+                    if notify_proto:
                         state._notify_field_population(cvar.content)
                 elif not has_listeners:
                     state.set_points_to(cvar, diff)
@@ -415,21 +428,32 @@ class _SolverModulesMixin:
         dependencies.restore_bindings(applied_facts)
         if not is_summary_solver:
             if payload.pfg_node_pts:
+                env_get = env.get
+                pfg_succs_get = pfg_succs.get if pfg_succs else None
+                cbv_get = constraints_by_var.get if constraints_by_var else None
+                deps_get = deps_by_source.get if deps_by_source else None
+                once_get = deps_once_by_source.get if deps_once_by_source else None
                 for node, pts in payload.pfg_node_pts.items():
                     if not arena_matches and pts.arena is not arena:
                         pts = pts.rebase(arena)
-                    old_pts = env.get(node, empty_pts)
+                    old_pts = env_get(node, empty_pts)
                     if old_pts is pts:
                         continue
                     diff = pts if old_pts is empty_pts else (pts - old_pts)
                     if diff.is_empty():
                         continue
-                    raw_node = node.var if isinstance(node, NormalNode) else node
-                    has_listeners = (
-                        bool(pfg_succs.get(node))
-                        or bool(constraints_by_var.get(raw_node))
-                        or bool(deps_by_source.get(raw_node))
-                        or bool(deps_by_source.get(node))
+                    raw_node = node.var if type(node) is NormalNode else node
+                    has_listeners = bool(
+                        (pfg_succs_get is not None and pfg_succs_get(node))
+                        or (cbv_get is not None and cbv_get(raw_node))
+                        or (
+                            deps_get is not None
+                            and (deps_get(raw_node) or (raw_node is not node and deps_get(node)))
+                        )
+                        or (
+                            once_get is not None
+                            and (once_get(raw_node) or (raw_node is not node and once_get(node)))
+                        )
                     )
                     if not has_listeners and old_pts is empty_pts:
                         env[node] = pts

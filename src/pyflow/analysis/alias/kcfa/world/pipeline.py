@@ -53,6 +53,7 @@ class Pipeline:
         self._scheduled_by_name = {}
         self._truncated_recorded = set()
         self._unresolved_recorded = set()
+        self._namespace_ext_cache: dict[Path, bool] = {}
         self.build_scope_graph(self.config.filename)
 
     def get_world(self):
@@ -268,12 +269,22 @@ class Pipeline:
         return False
 
     @staticmethod
-    def _is_namespace_extended_package(search_root: Path, parts: Sequence[str]) -> bool:
+    def _is_namespace_extended_package(
+        search_root: Path,
+        parts: Sequence[str],
+        cache: dict[Path, bool] | None = None,
+    ) -> bool:
         cur = search_root
         for part in parts[:-1]:
             cur = cur / part
             init_file = cur / "__init__.py"
+            if cache is not None and init_file in cache:
+                if cache[init_file]:
+                    return True
+                continue
             if not init_file.is_file():
+                if cache is not None:
+                    cache[init_file] = False
                 continue
             try:
                 text = read_python_source(init_file)
@@ -281,12 +292,17 @@ class Pipeline:
                 try:
                     text = init_file.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
+                    if cache is not None:
+                        cache[init_file] = False
                     continue
             except OSError:
+                if cache is not None:
+                    cache[init_file] = False
                 continue
-            if "pkgutil" in text and "extend_path" in text:
-                return True
-            if "declare_namespace" in text:
+            is_ext = ("pkgutil" in text and "extend_path" in text) or ("declare_namespace" in text)
+            if cache is not None:
+                cache[init_file] = is_ext
+            if is_ext:
                 return True
         return False
 
@@ -328,7 +344,9 @@ class Pipeline:
                     and self._has_native_module_source(root_path, [*parts, stmt.name])
                 ):
                     return False
-                if self._is_namespace_extended_package(root_path, parts):
+                if self._is_namespace_extended_package(
+                    root_path, parts, getattr(self, "_namespace_ext_cache", None)
+                ):
                     return False
                 return True
         return False

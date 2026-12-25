@@ -147,6 +147,7 @@ class NamespaceManager:
     names2path: Dict[str, str]
     ns2path: Dict[Namespace, str]
     resolved_paths: Dict[str, Optional[str]]
+    _dir_entries_cache: Dict[str, Optional[frozenset[str]]]
     mock_root: Path
     framework_stub_roots: Tuple[Path, ...]
     mock_libs: bool
@@ -166,6 +167,7 @@ class NamespaceManager:
         self.names2path = {}
         self.ns2path = {}
         self.resolved_paths = {}
+        self._dir_entries_cache = {}
         self.mock_libs = mock_libs
         self.prefer_mock_libs = prefer_mock_libs
         self.mock_root = bundled_kcfa_stdlib_root()
@@ -211,53 +213,86 @@ class NamespaceManager:
         return path
 
     @staticmethod
-    def _has_exact_case_path(rootpath: str, parts: Sequence[str]) -> bool:
+    def _list_dir_entries(
+        directory: str,
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
+    ) -> Optional[frozenset[str]]:
+        if dir_cache is not None and directory in dir_cache:
+            return dir_cache[directory]
+        try:
+            entries = frozenset(os.listdir(directory))
+        except OSError:
+            if dir_cache is not None:
+                dir_cache[directory] = None
+            return None
+        if dir_cache is not None:
+            dir_cache[directory] = entries
+        return entries
+
+    @staticmethod
+    def _has_exact_case_path(
+        rootpath: str,
+        parts: Sequence[str],
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
+    ) -> bool:
         """Verify relative path components match on-disk casing (avoids macOS/Windows collisions)."""
         current = rootpath
-        try:
-            for part in parts:
-                if part not in os.listdir(current):
-                    return False
-                current = os.path.join(current, part)
-        except OSError:
-            return False
+        for part in parts:
+            entries = NamespaceManager._list_dir_entries(current, dir_cache)
+            if entries is None or part not in entries:
+                return False
+            current = os.path.join(current, part)
         return True
 
     @staticmethod
-    def _is_pep420_package_dir(rootpath: str, parts: Sequence[str]) -> bool:
+    def _is_pep420_package_dir(
+        rootpath: str,
+        parts: Sequence[str],
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
+    ) -> bool:
         """Return whether ``rootpath/parts`` is a PEP 420 namespace package directory."""
         if not parts:
             return False
         dir_path = os.path.join(rootpath, *parts)
         if not os.path.isdir(dir_path) or not NamespaceManager._has_exact_case_path(
-            rootpath, parts
+            rootpath, parts, dir_cache
         ):
             return False
-        try:
-            for entry in os.listdir(dir_path):
-                if entry.startswith(".") or entry == "__pycache__":
-                    continue
-                full = os.path.join(dir_path, entry)
-                if entry.endswith(".py") or os.path.isdir(full):
-                    return True
-        except OSError:
+        entries = NamespaceManager._list_dir_entries(dir_path, dir_cache)
+        if entries is None:
             return False
+        for entry in entries:
+            if entry.startswith(".") or entry == "__pycache__":
+                continue
+            full = os.path.join(dir_path, entry)
+            if entry.endswith(".py") or os.path.isdir(full):
+                return True
         return False
 
     @classmethod
-    def _resolve_module_file_on_root(cls, rootpath: str, ns: Namespace) -> Optional[str]:
+    def _resolve_module_file_on_root(
+        cls,
+        rootpath: str,
+        ns: Namespace,
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
+    ) -> Optional[str]:
         file_path = ns.to_filepath(rootpath=rootpath)
         if os.path.isfile(file_path) and cls._has_exact_case_path(
-            rootpath, [*ns.names[:-1], f"{ns.names[-1]}.py"]
+            rootpath, [*ns.names[:-1], f"{ns.names[-1]}.py"], dir_cache
         ):
             return file_path
         return None
 
     @classmethod
-    def _resolve_package_init_on_root(cls, rootpath: str, ns: Namespace) -> Optional[str]:
+    def _resolve_package_init_on_root(
+        cls,
+        rootpath: str,
+        ns: Namespace,
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
+    ) -> Optional[str]:
         dir_path = ns.to_dirpath(rootpath=rootpath)
         if os.path.isfile(dir_path) and cls._has_exact_case_path(
-            rootpath, [*ns.names, "__init__.py"]
+            rootpath, [*ns.names, "__init__.py"], dir_cache
         ):
             return dir_path
         return None
@@ -269,24 +304,26 @@ class NamespaceManager:
         ns: Namespace,
         *,
         allow_pep420: bool,
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
     ) -> Optional[str]:
-        matched = cls._resolve_module_file_on_root(rootpath, ns)
+        matched = cls._resolve_module_file_on_root(rootpath, ns, dir_cache)
         if matched is not None:
             return matched
-        matched = cls._resolve_package_init_on_root(rootpath, ns)
+        matched = cls._resolve_package_init_on_root(rootpath, ns, dir_cache)
         if matched is not None:
             return matched
-        if allow_pep420 and cls._is_pep420_package_dir(rootpath, ns.names):
+        if allow_pep420 and cls._is_pep420_package_dir(rootpath, ns.names, dir_cache):
             return os.path.join(rootpath, *ns.names)
         return None
 
     def find_ns_in_path(self, paths: List[str], ns: Namespace) -> Optional[str]:
+        dir_cache = getattr(self, "_dir_entries_cache", None)
         for path in paths:
-            matched = self._resolve_ns_on_root(path, ns, allow_pep420=False)
+            matched = self._resolve_ns_on_root(path, ns, allow_pep420=False, dir_cache=dir_cache)
             if matched is not None:
                 return self._cache_ns_path(ns, matched)
         for path in paths:
-            if self._is_pep420_package_dir(path, ns.names):
+            if self._is_pep420_package_dir(path, ns.names, dir_cache):
                 return self._cache_ns_path(ns, os.path.join(path, *ns.names))
         # A builtin parent does not make all of its attributes submodules.
         # Otherwise "from itertools import repeat" resolves a nonexistent
@@ -296,10 +333,15 @@ class NamespaceManager:
         return None
 
     @classmethod
-    def _find_stub_in_root(cls, stub_root: Path, ns: Namespace) -> Optional[str]:
+    def _find_stub_in_root(
+        cls,
+        stub_root: Path,
+        ns: Namespace,
+        dir_cache: Optional[Dict[str, Optional[frozenset[str]]]] = None,
+    ) -> Optional[str]:
         if not stub_root.exists():
             return None
-        return cls._resolve_ns_on_root(str(stub_root), ns, allow_pep420=False)
+        return cls._resolve_ns_on_root(str(stub_root), ns, allow_pep420=False, dir_cache=dir_cache)
 
     def _find_mock_path(self, ns: Namespace) -> Optional[str]:
         if not self.mock_libs:
@@ -308,13 +350,16 @@ class NamespaceManager:
             return None
         if ns.to_str() == "os.path":
             return str(self.mock_root / "posixpath.py")
-        return self._find_stub_in_root(self.mock_root, ns)
+        return self._find_stub_in_root(
+            self.mock_root, ns, getattr(self, "_dir_entries_cache", None)
+        )
 
     def _find_framework_stub_path(self, ns: Namespace) -> Optional[str]:
         if not self.mock_libs:
             return None
+        dir_cache = getattr(self, "_dir_entries_cache", None)
         for stub_root in self.framework_stub_roots:
-            matched = self._find_stub_in_root(stub_root, ns)
+            matched = self._find_stub_in_root(stub_root, ns, dir_cache)
             if matched is not None:
                 return matched
         return None
@@ -407,6 +452,7 @@ class NamespaceManager:
         is_root_init = cur_ns.names == ["__init__"] and (
             cur_path.endswith("__init__.py") or os.path.isdir(cur_path)
         )
+        dir_cache = getattr(self, "_dir_entries_cache", None)
         if is_root_init:
             if level > 1:
                 raise ValueError(
@@ -418,7 +464,9 @@ class NamespaceManager:
             if rel_ns is None:
                 if name:
                     succ_rel_ns = Namespace.build([name])
-                    matched = self._resolve_ns_on_root(root_path, succ_rel_ns, allow_pep420=True)
+                    matched = self._resolve_ns_on_root(
+                        root_path, succ_rel_ns, allow_pep420=True, dir_cache=dir_cache
+                    )
                     if matched is not None:
                         return succ_rel_ns, self._cache_ns_path(succ_rel_ns, matched)
                 return None
@@ -427,17 +475,19 @@ class NamespaceManager:
                 level -= 1
             rel_ns = cur_ns.relative_ns(module.split("."), level)
             root_path = get_root(cur_path, cur_ns.names)
-        rel_ns_file = self._resolve_module_file_on_root(root_path, rel_ns)
+        rel_ns_file = self._resolve_module_file_on_root(root_path, rel_ns, dir_cache)
         if rel_ns_file is not None:
             return rel_ns, self._cache_ns_path(rel_ns, rel_ns_file)
 
-        rel_ns_dir_init = self._resolve_package_init_on_root(root_path, rel_ns)
+        rel_ns_dir_init = self._resolve_package_init_on_root(root_path, rel_ns, dir_cache)
         rel_ns_dir = os.path.join(root_path, *rel_ns.names)
-        has_rel_pep420 = self._is_pep420_package_dir(root_path, rel_ns.names)
+        has_rel_pep420 = self._is_pep420_package_dir(root_path, rel_ns.names, dir_cache)
         if rel_ns_dir_init is not None or (name and (has_rel_pep420 or os.path.isdir(rel_ns_dir))):
             if name:
                 succ_rel_ns = rel_ns.next_ns([name])
-                matched = self._resolve_ns_on_root(root_path, succ_rel_ns, allow_pep420=True)
+                matched = self._resolve_ns_on_root(
+                    root_path, succ_rel_ns, allow_pep420=True, dir_cache=dir_cache
+                )
                 if matched is not None:
                     return succ_rel_ns, self._cache_ns_path(succ_rel_ns, matched)
 

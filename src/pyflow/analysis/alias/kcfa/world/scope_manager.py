@@ -23,6 +23,7 @@ class ModuleGraph:
         self.nodes = {*()}
         self.succ_module_index = {}
         self.succ_module_by_spec = {}
+        self._edge_count = 0
 
     def ensure_node(self, node: IRModule) -> None:
         """Register ``node`` in the graph without clearing existing edges."""
@@ -39,6 +40,7 @@ class ModuleGraph:
             self.preds[tgt].append(src)
         if tgt not in self.succs[src]:
             self.succs[src].append(tgt)
+            self._edge_count += 1
         self.succ_module_index[(src, stmt)] = tgt
         spec_key = (
             src,

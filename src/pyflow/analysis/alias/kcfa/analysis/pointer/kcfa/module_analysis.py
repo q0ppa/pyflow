@@ -321,6 +321,40 @@ def solve_dependency_scc(
     from .solver import PointerSolver
 
     parent_config = parent_solver.config
+    translation_error: Optional[Exception] = None
+    try:
+        constraints = parent_solver.ir_translator.translate_module(trigger_module_ir)
+    except TimeoutError:
+        raise
+    except Exception as exc:
+        translation_error = exc
+        constraints = []
+
+    if (
+        len(scc_modules) == 1
+        and not constraints
+        and translation_error is None
+        and not parent_solver._truncated_project_imports.get(trigger_module_ir)
+        and not parent_solver._unresolved_project_imports.get(trigger_module_ir)
+        and getattr(trigger_module_ir, "get_qualname", lambda: "")() != "sys"
+    ):
+        alloc_site = AllocSite.from_ir_node(trigger_module_ir, AllocKind.MODULE)
+        module_obj = ModuleObject(empty_context, alloc_site, trigger_module_ir)
+        ctx_scope = Scope.new(module_obj, None, empty_context, trigger_module_ir, None)
+        return {
+            trigger_module_ir: ModuleSummary(
+                module_name=trigger_module_ir.get_qualname(),
+                exports={},
+                functions={},
+                classes={},
+                visible_allocs=frozenset(),
+                module_ir=trigger_module_ir,
+                canonical_module_obj=module_obj,
+                module_scope=ctx_scope,
+                scc_payload=None,
+            )
+        }
+
     summary_budget = min(
         parent_config.max_iterations,
         getattr(parent_config, "summary_max_iterations", parent_config.max_iterations),
@@ -381,18 +415,13 @@ def solve_dependency_scc(
         )
     sub_solver.initialize_builtins(ctx_scope, empty_context)
 
-    try:
-        constraints = parent_solver.ir_translator.translate_module(trigger_module_ir)
-    except TimeoutError:
-        raise
-    except Exception as exc:
+    if translation_error is not None:
         sub_solver.mark_frontend_incomplete()
         sub_solver._unknown_tracker.record(
             UnknownKind.TRANSLATION_ERROR,
             trigger_module_ir.get_qualname(),
-            f"Error translating module scope: {exc}",
+            f"Error translating module scope: {translation_error}",
         )
-        constraints = []
 
     for constraint in constraints:
         sub_solver.add_constraint(ctx_scope, empty_context, constraint)
