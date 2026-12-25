@@ -100,6 +100,9 @@ class IRTranslator(
     def __init__(self, config: "Config"):
         self.config = config
         self._var_factory = VariableFactory()
+        self._var_cache: Dict[Tuple[str, VariableKind, Optional[int]], Variable] = {}
+        self._temp_var_cache: Dict[str, Variable] = {}
+        self._current_name_vars: Optional[Dict[str, Variable]] = None
         self._current_scope: Optional[object] = None
         self._current_module: Optional[object] = None
         self._current_graph: Optional[IRScopeGraph] = None
@@ -187,56 +190,88 @@ class IRTranslator(
             self._subscope_parents[sub] = graph
             self._register_subscopes(sub)
 
+    def _cached_var(
+        self, name: str, kind: VariableKind, ssa_version: Optional[int] = None
+    ) -> Variable:
+        if kind is VariableKind.TEMPORARY:
+            if "@" in name:
+                return self._var_factory.make_variable(name, kind, ssa_version)
+            cached = self._temp_var_cache.get(name)
+            if cached is None:
+                cached = self._var_factory.make_variable(name, kind, ssa_version)
+                self._temp_var_cache[name] = cached
+            return cached
+        cache_key = (name, kind, ssa_version)
+        cached = self._var_cache.get(cache_key)
+        if cached is None:
+            cached = self._var_factory.make_variable(name, kind, ssa_version)
+            self._var_cache[cache_key] = cached
+        return cached
+
     def _var_from_reg(self, reg: Reg, graph: Optional[IRScopeGraph] = None) -> Variable:
+        storage = reg.storage
+        if storage is StorageKind.TEMPORARY:
+            return self._cached_var(reg.name, VariableKind.TEMPORARY)
+        if storage is StorageKind.GLOBAL_SLOT:
+            return self._cached_var(reg.name, VariableKind.GLOBAL)
+        if storage is StorageKind.PARAM:
+            return self._cached_var(reg.name, VariableKind.LOCAL, None)
         g = graph or self._current_graph
-        ssa_enabled = bool(getattr(self.config, "flow_sensitive_ssa", True))
-        if reg.storage is StorageKind.TEMPORARY:
-            return self._var_factory.make_variable(reg.name, VariableKind.TEMPORARY)
-        if reg.storage is StorageKind.GLOBAL_SLOT:
-            return self._var_factory.make_variable(reg.name, VariableKind.GLOBAL)
-        if reg.storage is StorageKind.PARAM:
-            return self._var_factory.make_variable(reg.name, VariableKind.LOCAL, ssa_version=None)
-        if reg.storage is StorageKind.LOCAL_SSA:
+        if storage is StorageKind.LOCAL_SSA:
             base_kind = (
                 VariableKind.GLOBAL
                 if (g is not None and g.lexical.kind == "module")
                 else VariableKind.LOCAL
             )
-            ver = reg.version if ssa_enabled else None
-            return self._var_factory.make_variable(reg.name, base_kind, ssa_version=ver)
-        if reg.storage is StorageKind.CLASS_SLOT:
+            ver = reg.version if getattr(self.config, "flow_sensitive_ssa", True) else None
+            return self._cached_var(reg.name, base_kind, ver)
+        if storage is StorageKind.CLASS_SLOT:
             self._register_local_var(reg.name)
-            return self._var_factory.make_variable(reg.name, VariableKind.LOCAL)
+            return self._cached_var(reg.name, VariableKind.LOCAL)
         # StorageKind.CELL_SLOT
         if g is not None:
-            if reg.name in g.lexical.nonlocals:
-                return self._var_factory.make_variable(reg.name, VariableKind.NONLOCAL)
-            if reg.name in g.lexical.locals:
-                return self._var_factory.make_variable(reg.name, VariableKind.LOCAL)
+            lex = g.lexical
+            if reg.name in lex.nonlocals:
+                return self._cached_var(reg.name, VariableKind.NONLOCAL)
+            if reg.name in lex.locals:
+                return self._cached_var(reg.name, VariableKind.LOCAL)
             enclosing_kind = self._resolve_enclosing_variable_kind(reg.name)
             if enclosing_kind is not None:
-                return self._var_factory.make_variable(reg.name, enclosing_kind)
-        return self._var_factory.make_variable(reg.name, VariableKind.CELL)
+                return self._cached_var(reg.name, enclosing_kind)
+        return self._cached_var(reg.name, VariableKind.CELL)
 
     def _make_variable(self, name: str, *, for_store: bool = False) -> Variable:
-        if name.startswith("$"):
-            return self._var_factory.make_variable(name, VariableKind.TEMPORARY)
+        if name and name[0] == "$":
+            return self._cached_var(name, VariableKind.TEMPORARY)
+        name_cache = self._current_name_vars
+        if name_cache is not None:
+            cached = name_cache.get(name)
+            if cached is not None:
+                return cached
         g = self._current_graph
         if g is not None:
-            if name in g.lexical.globals or g.lexical.kind == "module":
-                return self._var_factory.make_variable(name, VariableKind.GLOBAL)
-            if name in g.lexical.nonlocals:
-                return self._var_factory.make_variable(name, VariableKind.NONLOCAL)
-            if name in g.lexical.locals or name in g.lexical.arg_names:
-                return self._var_factory.make_variable(name, VariableKind.LOCAL)
-            if name == "__class__" and self._is_in_class_method():
-                return self._var_factory.make_variable(name, VariableKind.CELL)
-            enclosing_kind = self._resolve_enclosing_variable_kind(name)
-            if enclosing_kind is not None:
-                return self._var_factory.make_variable(name, enclosing_kind)
-            if name in g.lexical.free_vars or name in g.lexical.cell_vars:
-                return self._var_factory.make_variable(name, VariableKind.CELL)
-        return self._var_factory.make_variable(name, VariableKind.GLOBAL)
+            lex = g.lexical
+            if name in lex.globals or lex.kind == "module":
+                var = self._cached_var(name, VariableKind.GLOBAL)
+            elif name in lex.nonlocals:
+                var = self._cached_var(name, VariableKind.NONLOCAL)
+            elif name in lex.locals or name in lex.arg_names:
+                var = self._cached_var(name, VariableKind.LOCAL)
+            elif name == "__class__" and self._is_in_class_method():
+                var = self._cached_var(name, VariableKind.CELL)
+            else:
+                enclosing_kind = self._resolve_enclosing_variable_kind(name)
+                if enclosing_kind is not None:
+                    var = self._cached_var(name, enclosing_kind)
+                elif name in lex.free_vars or name in lex.cell_vars:
+                    var = self._cached_var(name, VariableKind.CELL)
+                else:
+                    var = self._cached_var(name, VariableKind.GLOBAL)
+        else:
+            var = self._cached_var(name, VariableKind.GLOBAL)
+        if name_cache is not None:
+            name_cache[name] = var
+        return var
 
     def _operand_var(
         self,
@@ -294,9 +329,14 @@ class IRTranslator(
             return constraints
 
         self._register_subscopes(graph)
-        prev_scope, prev_graph = self._current_scope, self._current_graph
+        prev_scope, prev_graph, prev_name_vars = (
+            self._current_scope,
+            self._current_graph,
+            self._current_name_vars,
+        )
         self._current_scope = func
         self._current_graph = graph
+        self._current_name_vars = {}
         locals_set = self._local_vars.setdefault(func, set())
         locals_set.update(graph.lexical.locals)
         locals_set.update(graph.lexical.arg_names)
@@ -308,6 +348,7 @@ class IRTranslator(
         finally:
             self._current_scope = prev_scope
             self._current_graph = prev_graph
+            self._current_name_vars = prev_name_vars
 
         self._scope_constraints[func] = constraints
         return constraints
@@ -323,14 +364,16 @@ class IRTranslator(
             return constraints
 
         self._register_subscopes(graph)
-        prev_scope, prev_mod, prev_graph = (
+        prev_scope, prev_mod, prev_graph, prev_name_vars = (
             self._current_scope,
             self._current_module,
             self._current_graph,
+            self._current_name_vars,
         )
         self._current_scope = module
         self._current_module = module
         self._current_graph = graph
+        self._current_name_vars = {}
         self._local_vars.setdefault(module, set()).update(graph.lexical.locals)
         self._scope_const_values = {}
         self._scope_slices = {}
@@ -341,6 +384,7 @@ class IRTranslator(
             self._current_scope = prev_scope
             self._current_module = prev_mod
             self._current_graph = prev_graph
+            self._current_name_vars = prev_name_vars
 
         self._scope_constraints[module] = constraints
         return constraints
@@ -356,9 +400,14 @@ class IRTranslator(
         self._register_subscopes(graph)
         old_used = getattr(self, "used_variables", [])
         self.used_variables: List[Variable] = []
-        prev_scope, prev_graph = self._current_scope, self._current_graph
+        prev_scope, prev_graph, prev_name_vars = (
+            self._current_scope,
+            self._current_graph,
+            self._current_name_vars,
+        )
         self._current_scope = cls_stmt
         self._current_graph = graph
+        self._current_name_vars = {}
         self._local_vars.setdefault(cls_stmt, set()).update(graph.lexical.locals)
         self._scope_const_values = {}
         self._scope_slices = {}
@@ -375,6 +424,7 @@ class IRTranslator(
         finally:
             self._current_scope = prev_scope
             self._current_graph = prev_graph
+            self._current_name_vars = prev_name_vars
 
         self._class_used_variables[cls_stmt] = list(self.used_variables)
         self.used_variables = old_used
@@ -387,12 +437,17 @@ class IRTranslator(
         """Translate a standalone ``IRScopeGraph`` (used for dynamic ``eval``/``exec``)."""
         constraints: List[Constraint] = []
         self._register_subscopes(graph)
-        prev_scope, prev_graph = self._current_scope, self._current_graph
+        prev_scope, prev_graph, prev_name_vars = (
+            self._current_scope,
+            self._current_graph,
+            self._current_name_vars,
+        )
         if target_scope is not None:
             self._current_scope = target_scope
         elif self._current_scope is None:
             self._current_scope = graph
         self._current_graph = graph
+        self._current_name_vars = {}
         self._scope_const_values = {}
         self._scope_slices = {}
         try:
@@ -400,6 +455,7 @@ class IRTranslator(
         finally:
             self._current_scope = prev_scope
             self._current_graph = prev_graph
+            self._current_name_vars = prev_name_vars
         return constraints
 
     def _translate_graph_body(self, graph: IRScopeGraph, constraints: List[Constraint]) -> None:
@@ -431,24 +487,136 @@ class IRTranslator(
         new_tgt = Reg(synthetic, version=None, storage=StorageKind.TEMPORARY)
         return replace(instr, target=new_tgt)
 
-    def _class_has_enum_base(self, cls_stmt: object, graph: IRScopeGraph) -> bool:
+    def _class_has_enum_base(
+        self,
+        cls_stmt: object,
+        graph: IRScopeGraph,
+        visited: Optional[Set[object]] = None,
+    ) -> bool:
         meta = graph.class_meta
         if meta is None:
             return False
+        if visited is None:
+            visited = set()
+        if graph in visited:
+            return False
+        visited.add(graph)
+        enum_aliases = {f"enum.{name}" for name in self._ENUM_BASE_NAMES}
         for base_op, _ in meta.bases:
-            if isinstance(base_op, Reg) and base_op.name in self._ENUM_BASE_NAMES:
-                return True
-        parent = self.scope_manager.father.get(cls_stmt) if cls_stmt is not None else None
-        parent_graph = self._get_canonical_graph(parent) if parent is not None else None
-        if parent_graph is not None:
-            loads: Dict[Reg, str] = {}
-            for _, ins in parent_graph.iter_instrs():
-                if isinstance(ins, LoadAttr):
-                    loads[ins.target] = ins.attr
-            for base_op, _ in meta.bases:
-                if isinstance(base_op, Reg) and loads.get(base_op) in self._ENUM_BASE_NAMES:
+            if isinstance(base_op, Reg):
+                if base_op.name in self._ENUM_BASE_NAMES:
                     return True
+                if self._import_aliases.get(base_op.name) in enum_aliases:
+                    return True
+        parent = self._parent_of_scope(cls_stmt) if cls_stmt is not None else None
+        if parent is None and cls_stmt is not graph:
+            parent = self._subscope_parents.get(graph)
+        parent_graph = self._get_canonical_graph(parent) if parent is not None else None
+        loads: Dict[Reg, Tuple[Reg, str]] = {}
+        if parent_graph is not None:
+            for _, ins in parent_graph.iter_instrs():
+                if isinstance(ins, LoadAttr) and isinstance(ins.base, Reg):
+                    loads[ins.target] = (ins.base, ins.attr)
+            for base_op, _ in meta.bases:
+                if isinstance(base_op, Reg) and base_op in loads:
+                    mod_reg, attr_name = loads[base_op]
+                    if attr_name in self._ENUM_BASE_NAMES:
+                        return True
+                    # Check already-loaded imported module for indirect Enum subclass.
+                    base_cls = self._lookup_imported_class_graph(
+                        parent, parent_graph, mod_reg.name, attr_name
+                    )
+                    if base_cls is not None and self._class_has_enum_base(
+                        base_cls, base_cls, visited
+                    ):
+                        return True
+        for base_op, _ in meta.bases:
+            if not isinstance(base_op, Reg) or base_op in loads:
+                continue
+            base_name = base_op.name
+            base_cls = self._lookup_lexical_class_for_enum(parent, base_name)
+            if base_cls is not None and self._class_has_enum_base(base_cls, base_cls, visited):
+                return True
         return False
+
+    def _lookup_lexical_class_for_enum(
+        self, start_scope: Optional[object], name: str
+    ) -> Optional[IRScopeGraph]:
+        cur = start_scope
+        seen: Set[object] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            g = self._get_canonical_graph(cur)
+            if g is not None:
+                for _, ins in g.iter_instrs():
+                    if (
+                        isinstance(ins, MakeClass)
+                        and isinstance(ins.target, Reg)
+                        and ins.target.name == name
+                    ):
+                        sub = self._subscope_graphs.get(ins.scope_qualname)
+                        if sub is not None:
+                            return sub
+                    if (
+                        isinstance(ins, ImportModule)
+                        and not ins.is_star
+                        and ins.target is not None
+                        and ins.target.name == name
+                        and (ins.module is not None or ins.level > 0)
+                        and ins.name
+                    ):
+                        mod_scope = self._enclosing_module() or cur
+                        mod_ir = self.scope_manager.get_module_graph().get_succ_module(
+                            mod_scope, ins
+                        )
+                        if mod_ir is not None:
+                            cls_g = self._find_class_in_loaded_module(mod_ir, ins.name)
+                            if cls_g is not None:
+                                return cls_g
+            cur = self._parent_of_scope(cur)
+        return None
+
+    def _lookup_imported_class_graph(
+        self,
+        parent_scope: Optional[object],
+        parent_graph: IRScopeGraph,
+        mod_local_name: str,
+        class_name: str,
+    ) -> Optional[IRScopeGraph]:
+        for _, ins in parent_graph.iter_instrs():
+            if (
+                isinstance(ins, ImportModule)
+                and not ins.is_star
+                and ins.target is not None
+                and ins.target.name == mod_local_name
+            ):
+                mod_scope = self._enclosing_module() or parent_scope
+                mod_ir = self.scope_manager.get_module_graph().get_succ_module(mod_scope, ins)
+                if mod_ir is not None:
+                    return self._find_class_in_loaded_module(mod_ir, class_name)
+        return None
+
+    def _find_class_in_loaded_module(
+        self, mod_ir: object, class_name: str
+    ) -> Optional[IRScopeGraph]:
+        mod_graph = (
+            mod_ir
+            if isinstance(mod_ir, IRScopeGraph)
+            else self.scope_manager.get_ir(mod_ir, "canonical_ir")
+        )
+        if not isinstance(mod_graph, IRScopeGraph) or mod_graph.deferred:
+            return None
+        for sub in mod_graph.subscopes:
+            self._subscope_graphs.setdefault(sub.qualname, sub)
+            self._subscope_parents.setdefault(sub, mod_ir)
+        for _, ins in mod_graph.iter_instrs():
+            if (
+                isinstance(ins, MakeClass)
+                and isinstance(ins.target, Reg)
+                and ins.target.name == class_name
+            ):
+                return self._subscope_graphs.get(ins.scope_qualname)
+        return None
 
     def get_enum_value_variable(self, cls_stmt: object, member_name: str) -> Optional[str]:
         return self._enum_value_variables.get((cls_stmt, member_name))

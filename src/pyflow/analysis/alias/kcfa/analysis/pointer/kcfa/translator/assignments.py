@@ -24,6 +24,7 @@ from pyflow.ir.canonical import (
     LoadSubscr,
     Phi,
     Reg,
+    StorageKind,
     StoreAttr,
     StoreSubscr,
     WrapExceptionGroup,
@@ -222,17 +223,114 @@ class _AssignmentsTranslationMixin:
         ]
         return elem_var, constraints
 
+    def _graph_has_external_global_write(self, g, name: str) -> bool:
+        if g.lexical.has_dynamic_exec:
+            return True
+        stack = list(g.subscopes)
+        while stack:
+            sub = stack.pop()
+            if sub.lexical.has_dynamic_exec or name in sub.lexical.globals:
+                return True
+            stack.extend(sub.subscopes)
+        return False
+
+    def _safe_defs_for_reg(self, op: Reg) -> Optional[List[IRInstr]]:
+        g = self._current_graph
+        if g is None:
+            return None
+        if op.storage in (StorageKind.LOCAL_SSA, StorageKind.TEMPORARY):
+            return [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == op]
+        if op.storage is StorageKind.GLOBAL_SLOT and g.lexical.kind == "module":
+            if self._graph_has_external_global_write(g, op.name):
+                return None
+            out: List[IRInstr] = []
+            for _, ins in g.iter_instrs():
+                tgt = getattr(ins, "target", None)
+                if not isinstance(tgt, Reg) or tgt.name != op.name:
+                    continue
+                if (
+                    isinstance(ins, Copy)
+                    and tgt.storage is StorageKind.GLOBAL_SLOT
+                    and isinstance(ins.src, Reg)
+                    and ins.src.name == op.name
+                    and ins.src.storage is not StorageKind.GLOBAL_SLOT
+                ):
+                    continue
+                out.append(ins)
+            return out
+        return None
+
+    def _resolve_static_tuple_unpack(
+        self, op: object, seen: Optional[Set[Reg]] = None
+    ) -> Optional[Tuple[int, Optional[Tuple[object, ...]]]]:
+        """Return ``(length, const_values_or_none)`` for immutable tuple literals only."""
+        if not isinstance(op, Reg):
+            return None
+        if seen is None:
+            seen = set()
+        if op in seen:
+            return None
+        seen = seen | {op}
+        defs = self._safe_defs_for_reg(op)
+        if not defs or len(defs) != 1:
+            return None
+        ins = defs[0]
+        if isinstance(ins, AssignConst) and isinstance(ins.value.value, tuple):
+            return len(ins.value.value), ins.value.value
+        if isinstance(ins, Copy) and isinstance(ins.src, Reg):
+            return self._resolve_static_tuple_unpack(ins.src, seen)
+        if isinstance(ins, Phi) and ins.incoming:
+            first: Optional[Tuple[int, Optional[Tuple[object, ...]]]] = None
+            for _, inc_op in ins.incoming:
+                info = self._resolve_static_tuple_unpack(inc_op, seen)
+                if info is None:
+                    return None
+                if first is None:
+                    first = info
+                elif info[0] != first[0] or (info[1] is None) != (first[1] is None):
+                    return None
+                elif first[1] is not None and info[1] != first[1]:
+                    return None
+            return first
+        if isinstance(ins, AllocSequence) and ins.kind is ContainerKind.TUPLE:
+            total = 0
+            for elt_op, is_starred in ins.elements:
+                if not is_starred:
+                    total += 1
+                    continue
+                sub = self._resolve_static_tuple_unpack(elt_op, seen)
+                if sub is None:
+                    return None
+                total += sub[0]
+            return total, None
+        return None
+
     def _translate_alloc_sequence(self, instr: AllocSequence) -> List[Constraint]:
         constraints: List[Constraint] = []
         target_var = self._var_from_reg(instr.target)
         self._register_local_var(target_var)
         alloc_kind = _CONTAINER_TO_ALLOC_KIND[instr.kind]
-        has_starred = any(is_starred for _, is_starred in instr.elements)
         is_ordered = alloc_kind in (AllocKind.LIST, AllocKind.TUPLE)
-        positions_complete: Optional[bool] = (not has_starred) if is_ordered else None
-        literal_length: Optional[int] = (
-            len(instr.elements) if (is_ordered and not has_starred) else None
+        has_starred = any(is_starred for _, is_starred in instr.elements)
+        star_info: List[Optional[Tuple[int, Optional[Tuple[object, ...]]]]] = []
+        all_stars_resolved = is_ordered
+        total_len = 0
+        for elt_op, is_starred in instr.elements:
+            if not is_starred:
+                star_info.append(None)
+                total_len += 1
+                continue
+            info = self._resolve_static_tuple_unpack(elt_op) if is_ordered else None
+            star_info.append(info)
+            if info is None:
+                all_stars_resolved = False
+            else:
+                total_len += info[0]
+        within_pos_limit = total_len <= SEQUENCE_POSITION_LIMIT
+        positions_complete: Optional[bool] = (
+            (all_stars_resolved and (not has_starred or within_pos_limit)) if is_ordered else None
         )
+        literal_length: Optional[int] = total_len if (is_ordered and all_stars_resolved) else None
         alloc_site = AllocSite.from_ir_node(
             instr,
             alloc_kind,
@@ -240,29 +338,96 @@ class _AssignmentsTranslationMixin:
             positions_complete=positions_complete,
         )
         constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
-        seen_starred = False
+        tok_base = stable_token(instr)
+        pos: Optional[int] = 0 if is_ordered else None
         for i, (elt_op, is_starred) in enumerate(instr.elements):
             if is_starred:
-                seen_starred = True
+                info = star_info[i]
                 src_var = self._operand_var(elt_op, constraints, instr, f"star{i}")
-                _, star_constraints = self._emit_starred_literal_elements(
-                    instr, i, src_var, target_var
-                )
-                constraints.extend(star_constraints)
+                if info is not None and all_stars_resolved and within_pos_limit and pos is not None:
+                    star_len, const_vals = info
+                    for j in range(star_len):
+                        tmp_name = f"$star_pos_elem@{tok_base}_{i}_{j}"
+                        tmp_var = self._make_variable(tmp_name)
+                        if const_vals is not None:
+                            constraints.append(
+                                AllocConstraint(
+                                    target=tmp_var,
+                                    alloc_site=AllocSite.constant(
+                                        const_vals[j], token=tmp_name, site=instr
+                                    ),
+                                )
+                            )
+                        else:
+                            constraints.append(
+                                LoadConstraint(base=src_var, field=key(j), target=tmp_var)
+                            )
+                        if self.config.index_sensitive and pos + j < SEQUENCE_POSITION_LIMIT:
+                            constraints.append(
+                                StoreConstraint(base=target_var, field=key(pos + j), source=tmp_var)
+                            )
+                        constraints.append(
+                            StoreConstraint(base=target_var, field=elem(), source=tmp_var)
+                        )
+                    pos += star_len
+                else:
+                    pos = None
+                    _, star_constraints = self._emit_starred_literal_elements(
+                        instr, i, src_var, target_var
+                    )
+                    constraints.extend(star_constraints)
             else:
                 elt_var = self._operand_var(elt_op, constraints, instr, f"elt{i}")
                 if (
                     is_ordered
                     and self.config.index_sensitive
-                    and not seen_starred
-                    and i < SEQUENCE_POSITION_LIMIT
+                    and pos is not None
+                    and pos < SEQUENCE_POSITION_LIMIT
                 ):
                     constraints.append(
-                        StoreConstraint(base=target_var, field=key(i), source=elt_var)
+                        StoreConstraint(base=target_var, field=key(pos), source=elt_var)
                     )
                 constraints.append(StoreConstraint(base=target_var, field=elem(), source=elt_var))
+                if pos is not None:
+                    pos += 1
         self._record_class_member_var(target_var)
         return constraints
+
+    def _is_safe_dict_merge_source(self, op: object, seen: Optional[Set[Reg]] = None) -> bool:
+        """True iff ``op`` traces solely to ``AllocDict`` with supported literal key types."""
+        if not isinstance(op, Reg):
+            return False
+        if seen is None:
+            seen = set()
+        if op in seen:
+            return True
+        seen = seen | {op}
+        defs = self._safe_defs_for_reg(op)
+        if not defs:
+            return False
+        for ins in defs:
+            if isinstance(ins, Copy) and isinstance(ins.src, Reg):
+                if not self._is_safe_dict_merge_source(ins.src, seen):
+                    return False
+                continue
+            if isinstance(ins, Phi) and ins.incoming:
+                if not all(
+                    self._is_safe_dict_merge_source(inc_op, seen) for _, inc_op in ins.incoming
+                ):
+                    return False
+                continue
+            if isinstance(ins, AllocDict):
+                for ek, ev in ins.entries:
+                    if ek is None:
+                        if not self._is_safe_dict_merge_source(ev, seen):
+                            return False
+                    elif isinstance(ek, ConstOperand) and not isinstance(
+                        ek.value, (str, int, float, bool)
+                    ):
+                        return False
+                continue
+            return False
+        return True
 
     def _resolve_const_operand(self, op: object) -> Tuple[bool, object]:
         if isinstance(op, ConstOperand):
@@ -275,9 +440,13 @@ class _AssignmentsTranslationMixin:
         constraints: List[Constraint] = []
         target_var = self._var_from_reg(instr.target)
         self._register_local_var(target_var)
-        positions_complete = all(k is not None for k, _ in instr.entries)
+        has_dict_merge = any(k is None for k, _ in instr.entries)
+        safe_dict_merge = has_dict_merge and all(
+            self._is_safe_dict_merge_source(v_op) for k_op, v_op in instr.entries if k_op is None
+        )
+        positions_complete = (not has_dict_merge) or safe_dict_merge
         lit_keys_list: List[str] = []
-        all_str_keys = positions_complete
+        all_str_keys = not has_dict_merge
         for k_op, _ in instr.entries:
             if k_op is None:
                 all_str_keys = False
@@ -299,16 +468,21 @@ class _AssignmentsTranslationMixin:
             if k_op is None:
                 source_var = self._operand_var(v_op, constraints, instr, f"dmerge{i}")
                 tok = f"{tok_base}_{i}"
-                elem_var = self._make_variable(f"$dict_merge_elem@{tok}")
                 keys_var = self._make_variable(f"$dict_merge_keys@{tok}")
                 upd_fn = self._make_variable(f"$optional_callee@dict_merge_upd@{tok}")
                 merge_site = CallSite(
                     statement=instr, scope_name=self._get_current_scope_label(), index=i
                 )
+                if not safe_dict_merge:
+                    elem_var = self._make_variable(f"$dict_merge_elem@{tok}")
+                    constraints.extend(
+                        [
+                            LoadConstraint(base=source_var, field=elem(), target=elem_var),
+                            StoreConstraint(base=target_var, field=elem(), source=elem_var),
+                        ]
+                    )
                 constraints.extend(
                     [
-                        LoadConstraint(base=source_var, field=elem(), target=elem_var),
-                        StoreConstraint(base=target_var, field=elem(), source=elem_var),
                         LoadConstraint(base=source_var, field=dict_keys(), target=keys_var),
                         StoreConstraint(base=target_var, field=dict_keys(), source=keys_var),
                         AttrReadConstraint(

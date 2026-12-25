@@ -6,6 +6,10 @@ import logging
 from typing import Dict, List, Optional, Set, Union
 
 from pyflow.ir.canonical import (
+    AllocDict,
+    AllocSequence,
+    AllocSlice,
+    AssignConst,
     BinaryOp,
     BinaryOpKind,
     Call,
@@ -13,18 +17,26 @@ from pyflow.ir.canonical import (
     CompareOpKind,
     ConstOperand,
     Copy,
+    FormatString,
+    GuardNarrow,
     IRInstr,
     IRScopeGraph,
+    ImportModule,
     LoadAttr,
+    MakeClass,
+    MakeFunc,
+    Phi,
     Raise,
     Reg,
     Return,
     StorageKind,
     UnaryOp,
     UnaryOpKind,
+    WrapExceptionGroup,
 )
 from pyflow.ir.canonical.frame_slots import (
     AWAIT_RESULT_FIELD,
+    CAUGHT_EXCEPT_SENTINEL,
     CAUGHT_EXC_VAR,
     COROUTINE_VAR,
     GENERATOR_VAR,
@@ -359,7 +371,7 @@ class _ControlAndOpsTranslationMixin:
         elif isinstance(term.exc, Reg):
             exc_var = self._var_from_reg(term.exc)
             if term.exc.storage is StorageKind.TEMPORARY:
-                if self._temp_reg_may_be_class(term.exc):
+                if self._reg_may_be_exception_class(term.exc):
                     constraints.extend(
                         [
                             CopyConstraint(source=exc_var, target=raised_var),
@@ -391,7 +403,9 @@ class _ControlAndOpsTranslationMixin:
                         call_site=CallSite(statement=term, scope_name=site_label),
                     )
                 )
-            elif self._raise_name_may_be_a_class(term.exc.name):
+            elif self._reg_may_be_exception_class(term.exc) or self._raise_name_may_be_a_class(
+                term.exc.name
+            ):
                 constraints.extend(
                     [
                         CopyConstraint(source=exc_var, target=raised_var),
@@ -444,44 +458,197 @@ class _ControlAndOpsTranslationMixin:
         constraints.append(RaiseConstraint(exception=raised_var, cause=cause_var, site=term))
         return constraints
 
+    def _iter_lexical_graphs(self):
+        cur = self._current_scope if self._current_scope is not None else self._current_graph
+        seen: Set[object] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            g = self._get_canonical_graph(cur)
+            if g is not None:
+                yield g
+            parent = self._parent_of_scope(cur)
+            if parent is None and cur is self._current_scope and self._current_graph is not None:
+                parent = self._subscope_parents.get(self._current_graph)
+            cur = parent
+
+    def _named_defs_in_graph(self, g: IRScopeGraph, name: str) -> List[IRInstr]:
+        out: List[IRInstr] = []
+        for _, ins in g.iter_instrs():
+            tgt = getattr(ins, "target", None)
+            if not isinstance(tgt, Reg) or tgt.name != name:
+                continue
+            if (
+                isinstance(ins, Copy)
+                and tgt.storage is StorageKind.GLOBAL_SLOT
+                and isinstance(ins.src, Reg)
+                and ins.src.name == name
+                and ins.src.storage is not StorageKind.GLOBAL_SLOT
+            ):
+                continue
+            out.append(ins)
+        return out
+
+    def _find_lexical_class_graph(self, name: str) -> Optional[IRScopeGraph]:
+        if name in self._import_aliases:
+            return None
+        for g in self._iter_lexical_graphs():
+            lex = g.lexical
+            if name in lex.arg_names or name in lex.nonlocals:
+                return None
+            if (
+                name in lex.locals
+                or name in lex.cell_vars
+                or name in lex.free_vars
+                or (g.lexical.kind == "module" and name in lex.globals)
+            ):
+                defs = self._named_defs_in_graph(g, name)
+                if defs and all(isinstance(ins, MakeClass) for ins in defs):
+                    return self._subscope_graphs.get(defs[0].scope_qualname)
+                return None
+        return None
+
+    def _class_definitely_constructs_instance(
+        self, cls_graph: Optional[IRScopeGraph], seen: Optional[Set[str]] = None
+    ) -> bool:
+        if cls_graph is None:
+            return False
+        if seen is None:
+            seen = set()
+        if cls_graph.qualname in seen:
+            return False
+        seen.add(cls_graph.qualname)
+        meta = cls_graph.class_meta
+        if meta is None:
+            return False
+        if any(kw_name == "metaclass" for kw_name, _ in meta.keywords):
+            return False
+        if any(sub.name == "__new__" for sub in cls_graph.subscopes):
+            return False
+        if "__new__" in cls_graph.lexical.definitely_declared_names:
+            return False
+        if not meta.bases:
+            return True
+        for base_op, is_starred in meta.bases:
+            if is_starred or not isinstance(base_op, Reg):
+                return False
+            base_name = base_op.name
+            if base_name == "object" or base_name in BUILTIN_EXCEPTION_NAMES:
+                continue
+            base_graph = self._find_lexical_class_graph(base_name)
+            if not self._class_definitely_constructs_instance(base_graph, seen):
+                return False
+        return True
+
     def _is_known_exception_class(self, name: str, seen: Optional[Set[str]] = None) -> bool:
         if seen is None:
             seen = set()
         if name in seen:
             return False
         seen.add(name)
-        if name in BUILTIN_EXCEPTION_NAMES:
-            return True
         if name in self._import_aliases:
             return False
-        return any(
-            getattr(scope, "lexical", None) is not None
-            and scope.lexical.kind == "class"
-            and scope.name == name
-            for scope in self._subscope_graphs.values()
-        )
+        for g in self._iter_lexical_graphs():
+            lex = g.lexical
+            if name in lex.arg_names or name in lex.nonlocals:
+                return False
+            if (
+                name in lex.locals
+                or name in lex.cell_vars
+                or name in lex.free_vars
+                or (lex.kind == "module" and name in lex.globals)
+            ):
+                defs = self._named_defs_in_graph(g, name)
+                return bool(defs) and all(isinstance(ins, MakeClass) for ins in defs)
+        return name in BUILTIN_EXCEPTION_NAMES
 
-    def _temp_reg_may_be_class(self, reg: Reg) -> bool:
+    def _reg_defs_in_current_graph(self, reg: Reg) -> List[IRInstr]:
+        g = self._current_graph
+        if g is None:
+            return []
+        exact = [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == reg]
+        if exact:
+            return exact
+        if reg.storage is StorageKind.GLOBAL_SLOT:
+            return [
+                ins
+                for _, ins in g.iter_instrs()
+                if isinstance(getattr(ins, "target", None), Reg) and ins.target.name == reg.name
+            ]
+        return []
+
+    def _reg_may_be_exception_class(self, reg: Reg, seen: Optional[Set[Reg]] = None) -> bool:
         g = self._current_graph
         if g is None:
             return False
-        cur: Optional[Reg] = reg
-        seen: Set[Reg] = set()
-        while cur is not None and cur not in seen:
-            seen.add(cur)
-            found = False
-            for _, ins in g.iter_instrs():
-                if getattr(ins, "target", None) != cur:
+        if seen is None:
+            seen = set()
+        if reg in seen:
+            return False
+        seen.add(reg)
+        defs = self._reg_defs_in_current_graph(reg)
+        if not defs:
+            if reg.storage is StorageKind.PARAM:
+                return True
+            if reg.storage is StorageKind.GLOBAL_SLOT and reg.name in BUILTIN_EXCEPTION_NAMES:
+                return True
+            return self._raise_name_may_be_a_class(reg.name)
+        for ins in defs:
+            if isinstance(
+                ins,
+                (
+                    AssignConst,
+                    AllocSequence,
+                    AllocDict,
+                    AllocSlice,
+                    FormatString,
+                    WrapExceptionGroup,
+                ),
+            ):
+                continue
+            if isinstance(ins, Copy):
+                if ins.src.name == CAUGHT_EXCEPT_SENTINEL:
                     continue
-                if isinstance(ins, LoadAttr):
-                    return ins.attr[:1].isupper()
-                if isinstance(ins, Copy) and isinstance(ins.src, Reg):
-                    cur = ins.src
-                    found = True
-                    break
-                return False
-            if not found:
-                return False
+                if isinstance(ins.src, Reg) and self._reg_may_be_exception_class(ins.src, seen):
+                    return True
+                continue
+            if isinstance(ins, Phi):
+                for _, op in ins.incoming:
+                    if isinstance(op, Reg) and self._reg_may_be_exception_class(op, seen):
+                        return True
+                continue
+            if isinstance(ins, GuardNarrow):
+                if isinstance(ins.guard.var, Reg) and self._reg_may_be_exception_class(
+                    ins.guard.var, seen
+                ):
+                    return True
+                if (
+                    isinstance(ins.src, Reg)
+                    and ins.src != ins.guard.var
+                    and self._reg_may_be_exception_class(ins.src, seen)
+                ):
+                    return True
+                continue
+            if isinstance(ins, MakeFunc):
+                if ins.decorators:
+                    return True
+                continue
+            if isinstance(ins, ImportModule):
+                if ins.module is not None or ins.level > 0:
+                    return True
+                continue
+            if isinstance(ins, Call):
+                if isinstance(ins.callee, Reg):
+                    if (
+                        ins.callee.name in BUILTIN_EXCEPTION_NAMES
+                        and self._is_known_exception_class(ins.callee.name)
+                    ):
+                        continue
+                    cls_graph = self._find_lexical_class_graph(ins.callee.name)
+                    if self._class_definitely_constructs_instance(cls_graph):
+                        continue
+                return True
+            # MakeClass, LoadAttr, LoadSubscr, Await, etc. may produce a class.
+            return True
         return False
 
     def _raise_name_may_be_a_class(self, name: str, seen: Optional[Set[str]] = None) -> bool:
@@ -500,19 +667,121 @@ class _ControlAndOpsTranslationMixin:
             return True
         return name[:1].isupper()
 
+    def _exact_const_operand_value(self, op: object) -> Tuple[bool, object]:
+        if isinstance(op, ConstOperand):
+            return True, op.value
+        if (
+            isinstance(op, Reg)
+            and op.storage in (StorageKind.LOCAL_SSA, StorageKind.TEMPORARY)
+            and op in self._scope_const_values
+        ):
+            return True, self._scope_const_values[op]
+        return False, None
+
+    def _static_binary_result_kind(self, instr: BinaryOp) -> Optional[AllocKind]:
+        has_l, lv = self._exact_const_operand_value(instr.left)
+        has_r, rv = self._exact_const_operand_value(instr.right)
+        if not (has_l and has_r):
+            return None
+        lt, rt = type(lv), type(rv)
+        op = instr.op
+        if lt in (int, bool) and rt in (int, bool):
+            if op is BinaryOpKind.DIV:
+                return AllocKind.FLOAT
+            if op is BinaryOpKind.POW:
+                if rv >= 0:
+                    return AllocKind.INTEGER
+                return AllocKind.FLOAT
+            if op in (
+                BinaryOpKind.ADD,
+                BinaryOpKind.SUB,
+                BinaryOpKind.MULT,
+                BinaryOpKind.FLOORDIV,
+                BinaryOpKind.MOD,
+                BinaryOpKind.LSHIFT,
+                BinaryOpKind.RSHIFT,
+                BinaryOpKind.BITOR,
+                BinaryOpKind.BITXOR,
+                BinaryOpKind.BITAND,
+            ):
+                return AllocKind.INTEGER
+            return None
+        if lt in (int, bool, float) and rt in (int, bool, float):
+            if op in (
+                BinaryOpKind.ADD,
+                BinaryOpKind.SUB,
+                BinaryOpKind.MULT,
+                BinaryOpKind.DIV,
+                BinaryOpKind.FLOORDIV,
+                BinaryOpKind.MOD,
+            ):
+                return AllocKind.FLOAT
+            return None
+        if lt is str and rt is str and op is BinaryOpKind.ADD:
+            return AllocKind.STRING
+        if op is BinaryOpKind.MULT and (
+            (lt is str and rt in (int, bool)) or (rt is str and lt in (int, bool))
+        ):
+            return AllocKind.STRING
+        return None
+
+    def _is_guaranteed_builtin_container_reg(self, op: object) -> bool:
+        if not isinstance(op, Reg) or op.storage not in (
+            StorageKind.LOCAL_SSA,
+            StorageKind.TEMPORARY,
+        ):
+            return False
+        g = self._current_graph
+        if g is None:
+            return False
+        defs = [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == op]
+        return bool(defs) and all(isinstance(ins, (AllocSequence, AllocDict)) for ins in defs)
+
+    def _static_compare_result_kind(self, instr: CompareOp) -> Optional[AllocKind]:
+        if instr.op in (CompareOpKind.IS, CompareOpKind.IS_NOT):
+            return AllocKind.BOOLEAN
+        if instr.op in (CompareOpKind.IN, CompareOpKind.NOT_IN):
+            has_r, rv = self._exact_const_operand_value(instr.right)
+            if has_r and type(rv) in (str, bytes, tuple, frozenset):
+                return AllocKind.BOOLEAN
+            if self._is_guaranteed_builtin_container_reg(instr.right):
+                return AllocKind.BOOLEAN
+            return None
+        has_l, lv = self._exact_const_operand_value(instr.left)
+        has_r, rv = self._exact_const_operand_value(instr.right)
+        if not (has_l and has_r):
+            return None
+        safe_scalar_types = (int, bool, float, str, bytes, type(None), complex)
+        if type(lv) in safe_scalar_types and type(rv) in safe_scalar_types:
+            return AllocKind.BOOLEAN
+        return None
+
+    def _static_unary_result_kind(self, operand: object, op: UnaryOpKind) -> Optional[AllocKind]:
+        has_val, val = self._exact_const_operand_value(operand)
+        if not has_val:
+            return None
+        vt = type(val)
+        if vt in (int, bool) and op in (UnaryOpKind.POS, UnaryOpKind.NEG, UnaryOpKind.INVERT):
+            return AllocKind.INTEGER
+        if vt is float and op in (UnaryOpKind.POS, UnaryOpKind.NEG):
+            return AllocKind.FLOAT
+        return None
+
     def _emit_binary_dunder_pair(
         self,
         left_var: Variable,
         right_var: Variable,
         target_var: Variable,
         op_kind: Union[BinaryOpKind, CompareOpKind],
+        *,
+        site_token: Optional[str] = None,
     ) -> List[Constraint]:
         constraints: List[Constraint] = []
         op_name = BINOP_TABLE.get(op_kind)
         if not op_name:
             return constraints
 
-        token = stable_token(left_var)
+        token = site_token if site_token is not None else stable_token(left_var)
         method_var = self._make_variable(f"$optional_callee@binop:{op_name}@{token}")
         call_site = CallSite(
             statement=SourceSpan(label=f"{op_name}(_right)"),
@@ -538,7 +807,7 @@ class _ControlAndOpsTranslationMixin:
         )
         rop_name = REFLECTED_BINOP_TABLE.get(op_kind)
         if rop_name is not None:
-            rtoken = stable_token(right_var)
+            rtoken = site_token if site_token is not None else stable_token(right_var)
             rmethod_var = self._make_variable(f"$optional_callee@rbinop:{rop_name}@{rtoken}")
             rcall_site = CallSite(
                 statement=SourceSpan(label=f"{rop_name}(_left)"),
@@ -570,10 +839,11 @@ class _ControlAndOpsTranslationMixin:
         target_var = self._var_from_reg(instr.target)
         left_var = self._operand_var(instr.left, constraints, instr, "left")
         right_var = self._operand_var(instr.right, constraints, instr, "right")
+        result_kind = self._static_binary_result_kind(instr) or AllocKind.UNKNOWN
         constraints.append(
             AllocConstraint(
                 target=target_var,
-                alloc_site=AllocSite.from_ir_node(instr, AllocKind.UNKNOWN),
+                alloc_site=AllocSite.from_ir_node(instr, result_kind),
             )
         )
         constraints.extend(self._emit_binary_dunder_pair(left_var, right_var, target_var, instr.op))
@@ -584,11 +854,12 @@ class _ControlAndOpsTranslationMixin:
         target_var = self._var_from_reg(instr.target)
         left_var = self._operand_var(instr.left, constraints, instr, "left")
         right_var = self._operand_var(instr.right, constraints, instr, "right")
+        result_kind = self._static_compare_result_kind(instr) or AllocKind.UNKNOWN
 
         constraints.append(
             AllocConstraint(
                 target=target_var,
-                alloc_site=AllocSite.from_ir_node(instr, AllocKind.UNKNOWN),
+                alloc_site=AllocSite.from_ir_node(instr, result_kind),
             )
         )
         if instr.op in (CompareOpKind.IS, CompareOpKind.IS_NOT):
@@ -616,6 +887,8 @@ class _ControlAndOpsTranslationMixin:
             in_next_fn = self._make_variable(f"$optional_callee@in_next@{tok}")
             in_gi_fn = self._make_variable(f"$optional_callee@in_getitem@{tok}")
             in_gi_idx = self._make_variable(f"$in_getitem_idx@{tok}")
+            in_elem = self._make_variable(f"$in_elem@{tok}")
+            in_eq_res = self._make_variable(f"$in_eq_res@{tok}")
             constraints.extend(
                 [
                     AttrReadConstraint(
@@ -640,7 +913,11 @@ class _ControlAndOpsTranslationMixin:
                         type_only=True,
                     ),
                     CallConstraint(
-                        callee=in_next_fn, args=(), kwargs=(), target=None, call_site=iter_site
+                        callee=in_next_fn,
+                        args=(),
+                        kwargs=(),
+                        target=in_elem,
+                        call_site=iter_site,
                     ),
                     AllocConstraint(
                         target=in_gi_idx,
@@ -657,10 +934,19 @@ class _ControlAndOpsTranslationMixin:
                         callee=in_gi_fn,
                         args=(in_gi_idx,),
                         kwargs=(),
-                        target=None,
+                        target=in_elem,
                         call_site=iter_site,
                     ),
                 ]
+            )
+            constraints.extend(
+                self._emit_binary_dunder_pair(
+                    in_elem,
+                    dunder_right,
+                    in_eq_res,
+                    CompareOpKind.EQ,
+                    site_token=f"in_eq@{tok}",
+                )
             )
         return constraints
 
@@ -672,6 +958,7 @@ class _ControlAndOpsTranslationMixin:
         site: object,
         *,
         const_operand: Optional[ConstOperand] = None,
+        raw_operand: Optional[object] = None,
     ) -> List[Constraint]:
         constraints: List[Constraint] = []
         if op is UnaryOpKind.NOT:
@@ -701,11 +988,13 @@ class _ControlAndOpsTranslationMixin:
             statement=SourceSpan(label=f"{op_name}()"),
             scope_name=self._get_current_scope_label(),
         )
+        src_op = raw_operand if raw_operand is not None else const_operand
+        result_kind = self._static_unary_result_kind(src_op, op) or AllocKind.UNKNOWN
         constraints.extend(
             [
                 AllocConstraint(
                     target=target_var,
-                    alloc_site=AllocSite.from_ir_node(site, AllocKind.UNKNOWN),
+                    alloc_site=AllocSite.from_ir_node(site, result_kind),
                 ),
                 AttrReadConstraint(
                     base=operand_var,
@@ -733,7 +1022,12 @@ class _ControlAndOpsTranslationMixin:
         const_op = instr.operand if isinstance(instr.operand, ConstOperand) else None
         constraints.extend(
             self._translate_unary_op(
-                operand_var, target_var, instr.op, instr, const_operand=const_op
+                operand_var,
+                target_var,
+                instr.op,
+                instr,
+                const_operand=const_op,
+                raw_operand=instr.operand,
             )
         )
         return constraints

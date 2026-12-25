@@ -79,11 +79,23 @@ class Solver(Generic[Fact], ABC):
         return in_facts, out_facts
 
     @classmethod
+    def solve(cls, analysis: DataflowAnalysis[Fact]):
+        cfg = _unwrap_cfg(analysis.get_cfg())
+        if analysis.is_forward:
+            in_facts, out_facts = cls.init_forward(analysis, cfg=cfg)
+            cls.solve_forward(analysis, in_facts, out_facts, cfg=cfg)
+        else:
+            in_facts, out_facts = cls.init_backward(analysis, cfg=cfg)
+            cls.solve_backward(analysis, in_facts, out_facts, cfg=cfg)
+        return in_facts, out_facts
+
+    @classmethod
     def init_forward(
-        cls, analysis: DataflowAnalysis[Fact]
+        cls, analysis: DataflowAnalysis[Fact], *, cfg=None
     ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = _unwrap_cfg(analysis.get_cfg())
+        if cfg is None:
+            cfg = _unwrap_cfg(analysis.get_cfg())
         for node in cfg.blks:
             if node == cfg.entry_blk:
                 in_facts[node] = analysis.new_boundary_fact()
@@ -95,10 +107,11 @@ class Solver(Generic[Fact], ABC):
 
     @classmethod
     def init_backward(
-        cls, analysis: DataflowAnalysis[Fact]
+        cls, analysis: DataflowAnalysis[Fact], *, cfg=None
     ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = _unwrap_cfg(analysis.get_cfg())
+        if cfg is None:
+            cfg = _unwrap_cfg(analysis.get_cfg())
         for node in cfg.blks:
             if node == cfg.super_exit_blk:
                 in_facts[node] = analysis.new_boundary_fact()
@@ -169,11 +182,23 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         return postorder
 
     @classmethod
+    def solve(cls, analysis: DataflowAnalysis[Fact]):
+        cfg = _unwrap_cfg(analysis.get_cfg())
+        if analysis.is_forward:
+            in_facts, out_facts = cls.init_forward(analysis, cfg=cfg)
+            cls.solve_forward(analysis, in_facts, out_facts, cfg=cfg)
+        else:
+            in_facts, out_facts = cls.init_backward(analysis, cfg=cfg)
+            cls.solve_backward(analysis, in_facts, out_facts, cfg=cfg)
+        return in_facts, out_facts
+
+    @classmethod
     def init_forward(
-        cls, analysis: DataflowAnalysis[Fact]
+        cls, analysis: DataflowAnalysis[Fact], *, cfg=None
     ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = _unwrap_cfg(analysis.get_cfg())
+        if cfg is None:
+            cfg = _unwrap_cfg(analysis.get_cfg())
         entry_blk = cfg.entry_blk
         in_edges_map = cfg.in_edges
         need_transfer_edge = analysis.need_transfer_edge
@@ -207,8 +232,11 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         analysis: DataflowAnalysis[Fact],
         in_facts: Dict[BasicBlock, Fact],
         out_facts: Dict[BasicBlock, Fact],
+        *,
+        cfg=None,
     ):
-        cfg = _unwrap_cfg(analysis.get_cfg())
+        if cfg is None:
+            cfg = _unwrap_cfg(analysis.get_cfg())
         postorder = cls._cfg_postorder(cfg)
         is_canon = getattr(cfg, "is_canonical", False)
         work_list = deque(
@@ -250,10 +278,11 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
 
     @classmethod
     def init_backward(
-        cls, analysis: DataflowAnalysis[Fact]
+        cls, analysis: DataflowAnalysis[Fact], *, cfg=None
     ) -> Tuple[Dict[BasicBlock, Fact], Dict[BasicBlock, Fact]]:
         in_facts, out_facts = {}, {}
-        cfg = _unwrap_cfg(analysis.get_cfg())
+        if cfg is None:
+            cfg = _unwrap_cfg(analysis.get_cfg())
         super_exit_blk = cfg.super_exit_blk
         out_edges_map = cfg.out_edges
         need_transfer_edge = analysis.need_transfer_edge
@@ -283,8 +312,11 @@ class WorklistSolver(Generic[Fact], Solver[Fact]):
         analysis: DataflowAnalysis[Fact],
         in_facts: Dict[BasicBlock, Fact],
         out_facts: Dict[BasicBlock, Fact],
+        *,
+        cfg=None,
     ):
-        cfg = _unwrap_cfg(analysis.get_cfg())
+        if cfg is None:
+            cfg = _unwrap_cfg(analysis.get_cfg())
         postorder = cls._cfg_postorder(cfg)
         work_list = deque(blk for blk in postorder if blk != cfg.super_exit_blk)
         queued = set(work_list)

@@ -7,13 +7,17 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from pyflow.ir.canonical import (
     Annotate,
+    Call,
     ConstOperand,
+    Copy,
     IRScopeGraph,
     ImportModule,
+    LoadAttr,
     MakeClass,
     MakeFunc,
     Operand,
     Reg,
+    StorageKind,
 )
 
 from ..constraints import (
@@ -353,38 +357,134 @@ class _DefinitionsTranslationMixin:
             )
 
         dc_mask = sub_graph.class_meta.dataclass_decorator_mask if sub_graph.class_meta else ()
-        dataclass_decorators: List[Operand] = []
-        other_decorators: List[Operand] = []
+        has_only_verified_dc = True
         for idx, dec_op in enumerate(instr.decorators):
             if idx < len(dc_mask) and dc_mask[idx]:
-                dataclass_decorators.append(dec_op)
-            else:
-                other_decorators.append(dec_op)
+                if not self._is_verified_stdlib_dataclass_decorator(dec_op):
+                    has_only_verified_dc = False
+                    break
 
         current_var = raw_class_var
-        for dc_idx, dec_op in enumerate(dataclass_decorators):
-            self._apply_decorators(
-                [dec_op],
+        if has_only_verified_dc and any(dc_mask):
+            dataclass_decorators: List[Operand] = []
+            other_decorators: List[Operand] = []
+            for idx, dec_op in enumerate(instr.decorators):
+                if idx < len(dc_mask) and dc_mask[idx]:
+                    dataclass_decorators.append(dec_op)
+                else:
+                    other_decorators.append(dec_op)
+            for dc_idx, dec_op in enumerate(dataclass_decorators):
+                self._apply_decorators(
+                    [dec_op],
+                    current_var,
+                    sub_graph.name,
+                    instr,
+                    constraints,
+                    chain_result=False,
+                    index_offset=len(other_decorators) + dc_idx,
+                    site_node=sub_graph,
+                )
+            current_var = self._apply_decorators(
+                other_decorators,
                 current_var,
                 sub_graph.name,
                 instr,
                 constraints,
-                chain_result=False,
-                index_offset=len(other_decorators) + dc_idx,
+                chain_result=True,
                 site_node=sub_graph,
             )
-        current_var = self._apply_decorators(
-            other_decorators,
-            current_var,
-            sub_graph.name,
-            instr,
-            constraints,
-            chain_result=True,
-            site_node=sub_graph,
-        )
+        else:
+            current_var = self._apply_decorators(
+                instr.decorators,
+                current_var,
+                sub_graph.name,
+                instr,
+                constraints,
+                chain_result=True,
+                site_node=sub_graph,
+            )
         constraints.append(CopyConstraint(source=current_var, target=target_var))
         self._record_class_member_var(target_var)
         return constraints
+
+    def _is_unshadowed_stdlib_import(self, name: str, expected_alias: str) -> bool:
+        for g in self._iter_lexical_graphs():
+            lex = g.lexical
+            if name in lex.arg_names or name in lex.nonlocals:
+                return False
+            if (
+                name in lex.locals
+                or name in lex.cell_vars
+                or name in lex.free_vars
+                or (lex.kind == "module" and name in lex.globals)
+            ):
+                defs = []
+                for _, ins in g.iter_instrs():
+                    tgt = getattr(ins, "target", None)
+                    if not isinstance(tgt, Reg) or tgt.name != name:
+                        continue
+                    if (
+                        isinstance(ins, Copy)
+                        and tgt.storage is StorageKind.GLOBAL_SLOT
+                        and isinstance(ins.src, Reg)
+                        and ins.src.name == name
+                        and ins.src.storage is not StorageKind.GLOBAL_SLOT
+                    ):
+                        continue
+                    if (
+                        isinstance(ins, Copy)
+                        and isinstance(ins.src, Reg)
+                        and ins.src.storage is StorageKind.TEMPORARY
+                    ):
+                        src_defs = [
+                            s_ins
+                            for _, s_ins in g.iter_instrs()
+                            if getattr(s_ins, "target", None) == ins.src
+                        ]
+                        if len(src_defs) == 1 and isinstance(src_defs[0], ImportModule):
+                            defs.append(src_defs[0])
+                            continue
+                    defs.append(ins)
+                if not defs or not all(isinstance(ins, ImportModule) for ins in defs):
+                    return False
+                if g.lexical.kind == "module":
+                    return self._import_aliases.get(name) == expected_alias
+                return all(
+                    (
+                        f"{ins.module}.{ins.name}".lstrip(".") == expected_alias
+                        if (ins.module is not None or ins.level > 0)
+                        else ins.name == expected_alias
+                    )
+                    for ins in defs
+                )
+        return False
+
+    def _is_verified_stdlib_dataclass_decorator(
+        self, dec_op: Operand, seen: Optional[Set[Reg]] = None
+    ) -> bool:
+        if not isinstance(dec_op, Reg):
+            return False
+        if seen is None:
+            seen = set()
+        if dec_op in seen:
+            return False
+        seen.add(dec_op)
+        if dec_op.storage is not StorageKind.TEMPORARY:
+            return self._is_unshadowed_stdlib_import(dec_op.name, "dataclasses.dataclass")
+        g = self._current_graph
+        if g is None:
+            return False
+        defs = [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == dec_op]
+        if len(defs) != 1:
+            return False
+        ins = defs[0]
+        if isinstance(ins, Copy) and isinstance(ins.src, Reg):
+            return self._is_verified_stdlib_dataclass_decorator(ins.src, seen)
+        if isinstance(ins, Call) and isinstance(ins.callee, Reg):
+            return self._is_verified_stdlib_dataclass_decorator(ins.callee, seen)
+        if isinstance(ins, LoadAttr) and ins.attr == "dataclass" and isinstance(ins.base, Reg):
+            return self._is_unshadowed_stdlib_import(ins.base.name, "dataclasses")
+        return False
 
     def _enclosing_module(self) -> Optional[object]:
         scope: Optional[object] = (
@@ -486,13 +586,7 @@ class _DefinitionsTranslationMixin:
         self._register_local_var(target_var)
         self._record_class_member_var(target_var)
 
-        is_submodule_direct = (
-            module_ir is not None
-            and is_from_import
-            and bool(instr.name)
-            and module_ir.get_qualname() != (instr.module or "")
-            and module_ir.get_qualname().rsplit(".", 1)[-1] == instr.name
-        )
+        is_submodule_direct = self._is_submodule_direct(module_scope, module_ir, instr)
         if not is_from_import or is_submodule_direct:
             constraints.append(AllocConstraint(target=target_var, alloc_site=alloc_site))
             return constraints
@@ -505,3 +599,35 @@ class _DefinitionsTranslationMixin:
             ]
         )
         return constraints
+
+    def _is_submodule_direct(
+        self, module_scope: Optional[object], module_ir: Optional[object], instr: ImportModule
+    ) -> bool:
+        if module_ir is None or not (instr.module is not None or instr.level > 0) or not instr.name:
+            return False
+        mod_qual = module_ir.get_qualname()
+        level = int(instr.level or 0)
+        mod_parts = [part for part in (instr.module or "").split(".") if part]
+        if level == 0:
+            expected = ".".join((*mod_parts, instr.name))
+            return mod_qual == expected
+        cur_ns = self.world.module2ns.get(module_scope) if module_scope is not None else None
+        if cur_ns is not None:
+            cur_path = self.namespace_manager.ns2path.get(cur_ns, "")
+            is_root_init = cur_ns.names == ["__init__"] and (
+                cur_path.endswith("__init__.py") or (cur_path and not cur_path.endswith(".py"))
+            )
+            if is_root_init:
+                if level == 1:
+                    expected = ".".join((*mod_parts, instr.name))
+                    return mod_qual == expected
+            else:
+                adj_level = level - 1 if (cur_path.endswith("__init__.py")) else level
+                try:
+                    rel_ns = cur_ns.relative_ns(mod_parts, adj_level)
+                    expected = rel_ns.next_ns([instr.name]).to_str()
+                    return mod_qual == expected
+                except ValueError:
+                    pass
+        expected_suffix = ".".join((*mod_parts, instr.name))
+        return mod_qual == expected_suffix or mod_qual.endswith("." + expected_suffix)
