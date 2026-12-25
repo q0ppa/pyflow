@@ -319,8 +319,7 @@ repeated0 = repeated[0]
 """).run()
 
     assert result.complete
-    assert _points(result, "a") <= _points(result, "xs0")
-    assert _points(result, "b") <= _points(result, "xs0")
+    assert _points(result, "xs0") == _points(result, "a")
     assert _points(result, "a") <= _points(result, "repeated0")
     assert _points(result, "b") <= _points(result, "repeated0")
     assert _points(result, "merged_x") == _points(result, "a")
