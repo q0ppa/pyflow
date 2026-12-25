@@ -39,6 +39,18 @@ if TYPE_CHECKING:
     from ...solver import PointerSolver
 
 
+_DUNDER_CLASS = attr("__class__")
+_DUNDER_MISSING = attr("__missing__")
+_DUNDER_GETATTRIBUTE = attr("__getattribute__")
+_DUNDER_GETATTR = attr("__getattr__")
+_DUNDER_SETATTR = attr("__setattr__")
+_DUNDER_DELATTR = attr("__delattr__")
+_DEFAULT_OBJ_HOOK_NAMES = frozenset({"__getattribute__", "__setattr__", "__delattr__"})
+_READ_HOOKS = (_DUNDER_GETATTRIBUTE, _DUNDER_GETATTR)
+_WRITE_HOOKS = (_DUNDER_SETATTR,)
+_DELETE_HOOKS = (_DUNDER_DELATTR,)
+
+
 @dataclass(frozen=True, slots=True)
 class ClassMemberRead:
     """Low-level class binding lookup without invoking attribute interceptors."""
@@ -203,7 +215,8 @@ class _InstanceAttributeOpsMixin:
         """Install or replay an operation for one possible runtime class."""
         if lookup_class is None:
             self._watch_reassigned_class(solver, scope, obj, operation)
-        if isinstance(operation, ClassMemberRead):
+        op_type = type(operation)
+        if op_type is ClassMemberRead:
             self._install_class_lookup(
                 solver,
                 scope,
@@ -214,55 +227,117 @@ class _InstanceAttributeOpsMixin:
             )
             return
         field, name = self._resolve_attr(operation.attr)
-        args = (solver, scope, obj, field, name)
-        options = (operation.call_site, operation.direct, lookup_class)
-        if isinstance(operation, AttrReadConstraint):
+        call_site = operation.call_site
+        direct = operation.direct
+        is_summary = solver._is_summary_solver
+        if op_type is AttrReadConstraint or isinstance(operation, AttrReadConstraint):
+            type_only = operation.type_only
             self._apply_instance_attr_read(
-                *args, operation.target, *options, type_only=operation.type_only
+                solver,
+                scope,
+                obj,
+                field,
+                name,
+                operation.target,
+                call_site,
+                direct,
+                lookup_class,
+                type_only=type_only,
             )
-            hooks = () if operation.type_only else (self._DUNDER_GETATTRIBUTE, self._DUNDER_GETATTR)
-        elif isinstance(operation, AttrWriteConstraint):
-            self._apply_instance_attr_write(*args, operation.source, *options)
-            hooks = (self._DUNDER_SETATTR,)
+            if is_summary:
+                fields = (field,) if (direct or type_only) else (field, *_READ_HOOKS)
+                solver.summary_dependencies.record_class_access(
+                    scope, obj, operation, lookup_class, fields
+                )
+        elif op_type is AttrWriteConstraint or isinstance(operation, AttrWriteConstraint):
+            self._apply_instance_attr_write(
+                solver,
+                scope,
+                obj,
+                field,
+                name,
+                operation.source,
+                call_site,
+                direct,
+                lookup_class,
+            )
+            if is_summary:
+                fields = (field,) if direct else (field, *_WRITE_HOOKS)
+                solver.summary_dependencies.record_class_access(
+                    scope, obj, operation, lookup_class, fields
+                )
         else:
-            self._apply_instance_attr_delete(*args, *options)
-            hooks = (self._DUNDER_DELATTR,)
-
-        solver.summary_dependencies.record_class_access(
-            scope, obj, operation, lookup_class, (field,) if operation.direct else (field, *hooks)
-        )
+            self._apply_instance_attr_delete(
+                solver,
+                scope,
+                obj,
+                field,
+                name,
+                call_site,
+                direct,
+                lookup_class,
+            )
+            if is_summary:
+                fields = (field,) if direct else (field, *_DELETE_HOOKS)
+                solver.summary_dependencies.record_class_access(
+                    scope, obj, operation, lookup_class, fields
+                )
 
     def _watch_reassigned_class(self, solver, scope, obj, operation):
         """Keep ordinary and implicit attribute operations live across __class__ writes."""
         access = (scope, operation)
-        if solver.state._class_reassignment_accesses.add(obj, access):
+        state = solver.state
+        if state._class_reassignment_accesses.add(obj, access):
+            if obj in self._reassigned_class_watchers:
+                cls_ctx = state._field_ctx_cache.get((obj, _DUNDER_CLASS))
+                if cls_ctx is None:
+                    cls_pts = state.raw_field_points_to(obj, _DUNDER_CLASS)
+                else:
+                    cls_pts = state.get_points_to(cls_ctx)
+                if cls_pts.is_empty():
+                    return
+                self._bind_reassigned_classes(solver, obj, (access,), cls_pts)
+                return
             self.connect_reassigned_class_accesses(solver, obj, (access,))
+
+    def _bind_reassigned_class(self, solver, obj, pending, cls):
+        if cls != obj.class_obj:
+            apply_access = self.apply_instance_access
+            for scope, operation in pending:
+                apply_access(solver, scope, obj, operation, cls)
+
+    def _bind_reassigned_classes(self, solver, obj, pending, cls_pts):
+        own_cls = obj.class_obj
+        apply_access = self.apply_instance_access
+        for cls in cls_pts:
+            if (type(cls) is ClassObject or isinstance(cls, ClassObject)) and cls != own_cls:
+                for scope, operation in pending:
+                    apply_access(solver, scope, obj, operation, cls)
 
     def connect_reassigned_class_accesses(self, solver, obj, accesses):
         """Attach one watcher per receiver, including operations from imported summaries."""
         state = solver.state
-
-        def bind(cls, pending):
-            if cls != obj.class_obj:
-                for scope, operation in pending:
-                    self.apply_instance_access(solver, scope, obj, operation, cls)
-
-        if obj in self._reassigned_class_watchers:
-            for cls in state.raw_field_points_to(obj, self._DUNDER_CLASS):
-                if isinstance(cls, ClassObject):
-                    bind(cls, accesses)
+        watchers = self._reassigned_class_watchers
+        if obj in watchers:
+            cls_ctx = state._field_ctx_cache.get((obj, _DUNDER_CLASS))
+            if cls_ctx is None:
+                cls_pts = state.raw_field_points_to(obj, _DUNDER_CLASS)
+            else:
+                cls_pts = state.get_points_to(cls_ctx)
+            if not cls_pts.is_empty():
+                self._bind_reassigned_classes(solver, obj, accesses, cls_pts)
             return
-        self._reassigned_class_watchers.add(obj)
-        source = state.raw_field(
-            obj.class_obj.container_scope, obj.context, obj, self._DUNDER_CLASS
-        )
-        for cls in state.get_points_to(source):
-            if isinstance(cls, ClassObject):
-                bind(cls, accesses)
+        watchers.add(obj)
+        source = state.raw_field(obj.class_obj.container_scope, obj.context, obj, _DUNDER_CLASS)
+        cls_pts = state.get_points_to(source)
+        if not cls_pts.is_empty():
+            self._bind_reassigned_classes(solver, obj, accesses, cls_pts)
         state.on_each_object(
             ("instance-reassigned-class", obj),
             source,
-            lambda cls: bind(cls, state._class_reassignment_accesses[obj]),
+            lambda cls, _s=self, _sv=solver, _o=obj, _acc=state._class_reassignment_accesses: (
+                _s._bind_reassigned_class(_sv, _o, _acc[_o], cls)
+            ),
             obj_types=ClassObject,
             run_initial=False,
         )
@@ -312,7 +387,7 @@ class _InstanceAttributeOpsMixin:
                     PointsToSet.singleton(class_obj, arena=state.arena),
                 )
             )
-            reassigned_cls_field = state.raw_field(scope, context, base_obj, attr("__class__"))
+            reassigned_cls_field = state.raw_field(scope, context, base_obj, _DUNDER_CLASS)
             state._add_var_points_flow(reassigned_cls_field, target_ctx)
         if attr_name == "__getitem__":
             # ``dict.__getitem__`` raises for a missing key; a dict subclass
@@ -323,7 +398,7 @@ class _InstanceAttributeOpsMixin:
                 solver,
                 scope,
                 class_obj,
-                attr("__missing__"),
+                _DUNDER_MISSING,
                 target_ctx,
                 instance_obj=base_obj,
             )
@@ -378,7 +453,7 @@ class _InstanceAttributeOpsMixin:
 
         builtin_base = state.builtin_base_name(class_obj)
         if (builtin_base and attr_name in state._get_builtin_methods_for_type(builtin_base)) or (
-            attr_name in {"__getattribute__", "__setattr__", "__delattr__"}
+            attr_name in _DEFAULT_OBJ_HOOK_NAMES
             and not self._class_mro_declares(solver, class_obj, attr_name)
         ):
             # ``class B(list)`` instances expose the list method table.
@@ -400,17 +475,17 @@ class _InstanceAttributeOpsMixin:
             self._defer_instance_hook(
                 solver,
                 base_obj,
-                self._DUNDER_GETATTRIBUTE,
-                lambda: solver.special_methods.optional(
-                    scope,
-                    context,
-                    owner=base_obj,
-                    field=self._DUNDER_GETATTRIBUTE,
-                    key_=("attribute-hook", lookup_key, "__getattribute__"),
-                    args_factory=hook_args,
+                _DUNDER_GETATTRIBUTE,
+                lambda _sm=solver.special_methods, _sc=scope, _cx=context, _bo=base_obj, _lk=lookup_key, _ha=hook_args, _tv=target_var, _cs=call_site: _sm.optional(
+                    _sc,
+                    _cx,
+                    owner=_bo,
+                    field=_DUNDER_GETATTRIBUTE,
+                    key_=("attribute-hook", _lk, "__getattribute__"),
+                    args_factory=_ha,
                     kwargs=(),
-                    target=target_var,
-                    call_site=call_site,
+                    target=_tv,
+                    call_site=_cs,
                 ),
                 class_obj=class_obj,
             )
@@ -418,8 +493,9 @@ class _InstanceAttributeOpsMixin:
         # These candidates are all may-values; no priority filtering occurs.
         # Join directly into the result instead of scheduling an extra union node.
         result_node = state.normal_node(target_ctx)
+        allow_instance_field = not type_only and state.instance_field_allowed(class_obj, attr_field)
 
-        if not type_only and state.instance_field_allowed(class_obj, attr_field):
+        if allow_instance_field:
             instance_field = state.raw_field(scope, context, base_obj, attr_field)
             # Suppressing an instance value requires proving that the class
             # field is a data descriptor on every abstract execution.  Until
@@ -434,11 +510,7 @@ class _InstanceAttributeOpsMixin:
 
         if attr_field == self._DYNAMIC_ATTR_FIELD:
             state.register_dynamic_attr_wildcard_reader(base_obj, target_ctx)
-        elif (
-            not type_only
-            and attr_name != "__dict__"
-            and state.instance_field_allowed(class_obj, attr_field)
-        ):
+        elif allow_instance_field and attr_name != "__dict__":
             # ``setattr(obj, <non-constant name>, value)`` writes the dynamic
             # cell; any named read may observe it.  Skip ``__dict__`` so
             # arbitrary dynamic attribute values do not pollute the live

@@ -49,6 +49,7 @@ from ..object import (
     ListObject,
     MethodObject,
     ModuleObject,
+    NativeModuleObject,
     NativeObject,
     SetObject,
     TupleObject,
@@ -59,6 +60,52 @@ from ..stable_key import stable_token
 from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
+
+_MODULE_GETATTR_VAR = Variable(name="__getattr__", kind=VariableKind.GLOBAL)
+_ATTR_CLASS = attr("__class__")
+_ATTR_DICT = attr("__dict__")
+_ATTR_PATH = attr("__path__")
+_ATTR_CALL = attr("__call__")
+_DICT_KEYS_FIELD = dict_keys()
+_ELEM_FIELD = elem()
+_ELEM_ONLY_FIELD = elem_only()
+_KEY_ZERO_FIELD = key(0)
+_TYPE_OR_OBJECT = frozenset({"object", "type"})
+_NUMERIC_TYPE_NAMES = frozenset({"int", "float", "bool", "complex"})
+_BUILTIN_LIFECYCLE_ATTRS = frozenset(
+    {"__new__", "__init__", "__class_getitem__", "__or__", "__ror__"}
+)
+_CONTAINER_GETITEM_TYPES = frozenset({"list", "dict", "tuple", "set", "frozenset", "type"})
+_OBJECT_TYPE_HOOK_ATTRS = frozenset(
+    {"__getattribute__", "__setattr__", "__delattr__", "__init_subclass__"}
+)
+_DICT_CLASS_ATTRS = frozenset({"fromkeys", "__init__"})
+_BUILTIN_CLASS_TYPE_ATTRS = frozenset({"__call__", "__new__", "__init__", "__or__", "__ror__"})
+_BUILTIN_CLASS_OBJ_TYPE_ATTRS = frozenset(
+    {
+        "__new__",
+        "__init__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "__init_subclass__",
+        "__or__",
+        "__ror__",
+    }
+)
+_EXACT_BUILTIN_TYPES = {
+    ListObject: "list",
+    ByteArrayObject: "bytearray",
+    DictObject: "dict",
+    TupleObject: "tuple",
+    SetObject: "set",
+    FrozenSetObject: "frozenset",
+}
+_ALLOC_KIND_NUMERIC_TYPES = {
+    AllocKind.INTEGER: "int",
+    AllocKind.FLOAT: "float",
+    AllocKind.BOOLEAN: "bool",
+}
 
 
 class _FieldOperationsMixin:
@@ -83,6 +130,74 @@ class _FieldOperationsMixin:
         # through the dynamic attribute cell so unknown-key writes stay sound.
         return dynamic_attr()
 
+    def _emit_module_getattr(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        module_obj: "ModuleObject",
+        module_scope: "Scope",
+        getattr_ctx: "Ctx",
+        attr_name: str,
+        target: "Variable",
+    ) -> None:
+        installed = self.__dict__.get("_installed_module_getattr")
+        if installed is None:
+            installed = set()
+            self._installed_module_getattr = installed
+        entry_key = (scope, context, module_obj, attr_name, target)
+        if entry_key in installed:
+            return
+        installed.add(entry_key)
+        state = self.state
+        token = stable_token((scope, context, module_obj, target))
+        name_var = Variable(
+            name=f"$module_getattr_name@{token}:{attr_name}",
+            kind=VariableKind.TEMPORARY,
+        )
+        name_ctx = state.get_variable(scope, context, name_var)
+        const = ConstantObject(
+            context,
+            AllocSite(f"<module-getattr-name:{token}:{attr_name}>", AllocKind.CONSTANT),
+            attr_name,
+        )
+        self.solver.handle_new_points_to(
+            name_ctx, scope, PointsToSet.singleton(const, arena=state.arena)
+        )
+        callee_var = Variable(
+            name=f"$module_getattr_callee@{token}:{attr_name}",
+            kind=VariableKind.TEMPORARY,
+        )
+        callee_ctx = state.get_variable(scope, context, callee_var)
+        state._add_var_points_flow(getattr_ctx, callee_ctx)
+        self.add_constraint(
+            scope,
+            context,
+            CallConstraint(
+                callee=callee_var,
+                args=(name_var,),
+                kwargs=(),
+                target=target,
+                call_site=CallSite(
+                    statement=module_scope.stmt,
+                    scope_name=module_scope.stmt.get_qualname(),
+                    index=60,
+                ),
+            ),
+        )
+
+    def _flush_module_getattr(self, module_scope: "Scope", getattr_ctx: "Ctx") -> None:
+        if self.state.get_points_to(getattr_ctx).is_empty():
+            return
+        pending_map = self.__dict__.get("_pending_module_getattr")
+        if not pending_map:
+            return
+        pending = pending_map.pop(module_scope, None)
+        if not pending:
+            return
+        emit = self._emit_module_getattr
+        for scope, context, module_obj, attr_name, target in pending:
+            emit(scope, context, module_obj, module_scope, getattr_ctx, attr_name, target)
+
     def _install_module_getattr(
         self,
         scope: "Scope",
@@ -93,178 +208,178 @@ class _FieldOperationsMixin:
         target: "Variable",
     ) -> None:
         """Model PEP 562 module-level ``__getattr__(name)`` fallbacks."""
-        getattr_var = Variable(name="__getattr__", kind=VariableKind.GLOBAL)
-        getattr_ctx = self.state.get_variable(module_scope, module_scope.context, getattr_var)
-        token = stable_token((scope, context, module_obj, target))
-        installed: set = set()
-
-        def emit() -> None:
-            if self.state.get_points_to(getattr_ctx).is_empty():
-                return
-            if attr_name in installed:
-                return
-            installed.add(attr_name)
-            name_var = Variable(
-                name=f"$module_getattr_name@{token}:{attr_name}",
-                kind=VariableKind.TEMPORARY,
+        ctx_cache = self.__dict__.get("_module_getattr_ctxs")
+        if ctx_cache is None:
+            ctx_cache = {}
+            self._module_getattr_ctxs = ctx_cache
+        getattr_ctx = ctx_cache.get(module_scope)
+        if getattr_ctx is None:
+            getattr_ctx = self.state.get_variable(
+                module_scope, module_scope.context, _MODULE_GETATTR_VAR
             )
-            name_ctx = self.state.get_variable(scope, context, name_var)
-            const = ConstantObject(
-                context,
-                AllocSite(f"<module-getattr-name:{token}:{attr_name}>", AllocKind.CONSTANT),
-                attr_name,
-            )
-            self.solver.handle_new_points_to(
-                name_ctx, scope, PointsToSet.singleton(const, arena=self.state.arena)
-            )
-            callee_var = Variable(
-                name=f"$module_getattr_callee@{token}:{attr_name}",
-                kind=VariableKind.TEMPORARY,
-            )
-            callee_ctx = self.state.get_variable(scope, context, callee_var)
-            self.state._add_var_points_flow(getattr_ctx, callee_ctx)
-            self.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=callee_var,
-                    args=(name_var,),
-                    kwargs=(),
-                    target=target,
-                    call_site=CallSite(
-                        statement=module_scope.stmt,
-                        scope_name=module_scope.stmt.get_qualname(),
-                        index=60,
-                    ),
-                ),
-            )
+            ctx_cache[module_scope] = getattr_ctx
 
         if not self.state.get_points_to(getattr_ctx).is_empty():
-            emit()
+            self._emit_module_getattr(
+                scope, context, module_obj, module_scope, getattr_ctx, attr_name, target
+            )
             return
 
-        self.state.dependencies.subscribe_once_nonempty(
-            ("module-getattr", scope, context, module_obj, attr_name, target),
-            (getattr_ctx,),
-            emit,
-        )
+        pending_map = self.__dict__.get("_pending_module_getattr")
+        if pending_map is None:
+            pending_map = {}
+            self._pending_module_getattr = pending_map
+        pending = pending_map.get(module_scope)
+        entry = (scope, context, module_obj, attr_name, target)
+        if pending is None:
+            pending = {entry: None}
+            pending_map[module_scope] = pending
+            self.state.dependencies.subscribe_once_nonempty(
+                ("module-getattr-watch", module_scope),
+                (getattr_ctx,),
+                lambda _s=self, _ms=module_scope, _gc=getattr_ctx: _s._flush_module_getattr(
+                    _ms, _gc
+                ),
+            )
+        else:
+            pending[entry] = None
 
     def _apply_load(self, scope: "Scope", variable: "Ctx", c: "LoadConstraint", pts: "PointsToSet"):
         """Apply load constraint: target = base.field or target = base[index]."""
         context = scope.context
-        target_var = self.state.get_variable(scope, context, c.target)
-
+        state = self.state
+        arena = state.arena
+        target_var = state.get_variable(scope, context, c.target)
+        field = c.field
+        field_kind = field.kind if field is not None else None
+        field_name = field.name if field is not None else None
+        is_attr_field = field_kind is FieldKind.ATTRIBUTE
+        is_non_dunder_attr = is_attr_field and not is_dunder_name(field_name)
+        is_class_field = field == _ATTR_CLASS
+        dyn_field = self._DYNAMIC_ATTR_FIELD
+        is_dyn_field = field == dyn_field
+        get_builtin_methods = state._get_builtin_methods_for_type
+        singleton = PointsToSet.singleton
+        raw_field = state.raw_field
+        add_flow = state._add_var_points_flow
+        worklist_add = state._worklist.add
+        register_dyn = state.register_dynamic_attr_reader
+        exact_builtin_types = _EXACT_BUILTIN_TYPES
         record_events = self._record_semantic_events
+        builtin_type_names = self.__dict__.get("_builtin_callable_type_names")
+        if builtin_type_names is None:
+            builtin_type_names = (
+                _TYPE_OR_OBJECT
+                | state.BUILTIN_METHOD_BASES
+                | _NUMERIC_TYPE_NAMES
+                | BUILTIN_EXCEPTION_NAMES
+            )
+            self._builtin_callable_type_names = builtin_type_names
+        method_or_exc_names = self.__dict__.get("_method_or_exc_type_names")
+        if method_or_exc_names is None:
+            method_or_exc_names = (
+                state.BUILTIN_METHOD_BASES | _NUMERIC_TYPE_NAMES | BUILTIN_EXCEPTION_NAMES
+            )
+            self._method_or_exc_type_names = method_or_exc_names
+        method_bases = state.BUILTIN_METHOD_BASES
         for base_obj in pts:
+            base_type = type(base_obj)
             if record_events:
-                self.state.record_semantic_event(
+                state.record_semantic_event(
                     PointerEvent(PointerEventKind.LOAD, scope, context, c, base_obj)
                 )
-            if c.field == attr("__class__"):
-                builtin = self.state.types.runtime_builtin_class(
+            if is_class_field:
+                builtin = state.types.runtime_builtin_class(
                     base_obj,
                     self.context_selector.empty_context() if self.context_selector else context,
                 )
                 if builtin is not None:
                     self.solver.handle_new_points_to(
-                        target_var, scope, PointsToSet.singleton(builtin, arena=self.state.arena)
+                        target_var, scope, singleton(builtin, arena=arena)
                     )
-                    if not isinstance(base_obj, (BuiltinInstanceObject, ModuleObject)):
-                        continue
+                    if base_type is not BuiltinInstanceObject and base_type is not ModuleObject:
+                        if not isinstance(base_obj, (BuiltinInstanceObject, ModuleObject)):
+                            continue
 
-            if (
-                c.field is not None
-                and c.field.kind == FieldKind.ATTRIBUTE
-                and not is_dunder_name(c.field.name)
-            ):
+            if is_non_dunder_attr:
                 # ``setattr(obj, <non-constant name>, value)`` stores into the
                 # unknown-attribute cell.  Any attribute read on such an object
                 # may observe that value; without this join a dynamically
                 # populated object (``__init__(**kwargs)``, dataclasses,
                 # config/ORM models) lost every field it was given.
-                self.state.register_dynamic_attr_reader(scope, context, base_obj, target_var)
+                register_dyn(scope, context, base_obj, target_var)
 
-            if isinstance(base_obj, DictViewObject):
-                if (
-                    c.field is not None
-                    and c.field.kind is FieldKind.ATTRIBUTE
-                    and c.field.name
-                    and c.field.name in self.state._get_builtin_methods_for_type("dict")
-                ):
+            if base_type is DictViewObject:
+                if is_attr_field and field_name and field_name in get_builtin_methods("dict"):
                     method_obj = BuiltinMethodObject(
                         context=context,
                         alloc_site=AllocSite(
-                            stmt=f"<builtin_method:{c.field.name}>",
+                            stmt=f"<builtin_method:{field_name}>",
                             kind=AllocKind.BUILTIN,
                         ),
-                        method_name=c.field.name,
+                        method_name=field_name,
                         receiver=base_obj,
                         receiver_var=c.base,
                     )
-                    self.state._worklist.add(
+                    worklist_add(
                         (
                             scope,
                             NormalNode(target_var),
-                            PointsToSet.singleton(method_obj, self.state.arena),
+                            singleton(method_obj, arena),
                         )
                     )
                     continue
-                view_field = self._dict_view_field(c.field)
-                if view_field in (dict_keys(), elem()) and self.builtin_manager is not None:
+                view_field = self._dict_view_field(field)
+                if (
+                    view_field == _DICT_KEYS_FIELD or view_field == _ELEM_FIELD
+                ) and self.builtin_manager is not None:
                     handler = self.builtin_manager.get_handler()
                     handler.connect_attribute_mapping(scope, context, base_obj.instance, base_obj)
-                    if view_field == elem():
-                        self.state._add_var_points_flow(
-                            self.state.raw_field(scope, context, base_obj, elem()), target_var
-                        )
-                field_access = self.state.raw_field(scope, context, base_obj.instance, view_field)
-                self.state._add_var_points_flow(field_access, target_var)
-                if view_field.kind is FieldKind.ATTRIBUTE and not is_dunder_name(view_field.name):
-                    self.state.register_dynamic_attr_reader(
-                        scope, context, base_obj.instance, target_var
-                    )
-                elif view_field.kind is FieldKind.KEY:
-                    self.state.register_dynamic_attr_reader(
-                        scope, context, base_obj.instance, target_var
-                    )
-                elif view_field.kind is FieldKind.ELEMENT:
-                    dyn_access = self.state.raw_field(
-                        scope, context, base_obj.instance, self._DYNAMIC_ATTR_FIELD
-                    )
-                    self.state._add_var_points_flow(dyn_access, target_var)
-                    self.state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
-                elif view_field == self._DYNAMIC_ATTR_FIELD:
-                    self.state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
+                    if view_field == _ELEM_FIELD:
+                        add_flow(raw_field(scope, context, base_obj, _ELEM_FIELD), target_var)
+                field_access = raw_field(scope, context, base_obj.instance, view_field)
+                add_flow(field_access, target_var)
+                vf_kind = view_field.kind
+                if vf_kind is FieldKind.ATTRIBUTE and not is_dunder_name(view_field.name):
+                    register_dyn(scope, context, base_obj.instance, target_var)
+                elif vf_kind is FieldKind.KEY:
+                    register_dyn(scope, context, base_obj.instance, target_var)
+                elif vf_kind is FieldKind.ELEMENT:
+                    dyn_access = raw_field(scope, context, base_obj.instance, dyn_field)
+                    add_flow(dyn_access, target_var)
+                    state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
+                elif view_field == dyn_field:
+                    state.register_dynamic_attr_wildcard_reader(base_obj.instance, target_var)
                 continue
 
-            if isinstance(base_obj, NativeObject):
-                if c.field is None:
+            if (
+                base_type is NativeObject
+                or base_type is NativeModuleObject
+                or isinstance(base_obj, NativeObject)
+            ):
+                if field is None:
                     child_name = "*"
-                elif c.field.kind in (FieldKind.ATTRIBUTE, FieldKind.KEY):
-                    child_name = c.field.name or "*"
+                elif field_kind is FieldKind.ATTRIBUTE or field_kind is FieldKind.KEY:
+                    child_name = field_name or "*"
                 else:
                     child_name = "*"
                 child = base_obj.child(child_name)
-                self.state._worklist.add(
+                worklist_add(
                     (
                         scope,
                         NormalNode(target_var),
-                        PointsToSet.singleton(child, self.state.arena),
+                        singleton(child, arena),
                     )
                 )
                 continue
 
             # Special handling for module imports: from module import name
             # Instead of using field access, directly copy from module's variable
-            if (
-                isinstance(base_obj, ModuleObject)
-                and c.field
-                and c.field.kind == FieldKind.ATTRIBUTE
-            ):
+            if base_type is ModuleObject and is_attr_field:
                 # Get the module's internal scope
-                module_scope = self.state.get_internal_scope(base_obj)
+                module_scope = state.get_internal_scope(base_obj)
                 if module_scope:
-                    imported_var_name = c.field.name  # e.g., "foo" from module.foo
+                    imported_var_name = field_name  # e.g., "foo" from module.foo
                     if imported_var_name == "__dict__" and self.builtin_manager is not None:
                         namespace = self.builtin_manager.get_handler().module_namespace(
                             module_scope
@@ -272,7 +387,7 @@ class _FieldOperationsMixin:
                         self.solver.handle_new_points_to(
                             target_var,
                             scope,
-                            PointsToSet.singleton(namespace, arena=self.state.arena),
+                            singleton(namespace, arena=arena),
                         )
                         continue
                     if imported_var_name == "__path__":
@@ -296,12 +411,12 @@ class _FieldOperationsMixin:
                                     ),
                                     pkg_dir,
                                 )
-                                pkg_pts = PointsToSet.singleton(path_const, arena=self.state.arena)
-                                path_k0 = self.state.get_field(
-                                    module_scope, module_scope.context, path_list, key(0)
+                                pkg_pts = singleton(path_const, arena=arena)
+                                path_k0 = state.get_field(
+                                    module_scope, module_scope.context, path_list, _KEY_ZERO_FIELD
                                 )
-                                path_elem = self.state.get_field(
-                                    module_scope, module_scope.context, path_list, elem()
+                                path_elem = state.get_field(
+                                    module_scope, module_scope.context, path_list, _ELEM_FIELD
                                 )
                                 self.solver.handle_new_points_to(path_k0, module_scope, pkg_pts)
                                 self.solver.handle_new_points_to(path_elem, module_scope, pkg_pts)
@@ -310,21 +425,21 @@ class _FieldOperationsMixin:
                             self.solver.handle_new_points_to(
                                 target_var,
                                 scope,
-                                PointsToSet.singleton(path_list, arena=self.state.arena),
+                                singleton(path_list, arena=arena),
                             )
                             continue
-                    if imported_var_name == "*" or c.field == self._DYNAMIC_ATTR_FIELD:
+                    if imported_var_name == "*" or is_dyn_field:
                         # Reflective ``getattr(module, dynamic_name)`` reads
                         # from the module's exported globals/subscopes instead
                         # of failing on the literal synthetic name ``"*"``.
                         mod_ir = getattr(module_scope, "stmt", None)
                         bound_names = set(self.solver._module_bound_names(module_scope))
-                        if mod_ir is not None and self.state.scope_manager is not None:
-                            canon = self.state.scope_manager.get_ir(mod_ir, "canonical_ir")
+                        if mod_ir is not None and state.scope_manager is not None:
+                            canon = state.scope_manager.get_ir(mod_ir, "canonical_ir")
                             subs = (
                                 canon.subscopes
                                 if canon is not None
-                                else self.state.scope_manager.get_subscopes(mod_ir)
+                                else state.scope_manager.get_subscopes(mod_ir)
                             )
                             for sub in subs:
                                 sub_name = getattr(sub, "name", None)
@@ -333,20 +448,18 @@ class _FieldOperationsMixin:
                         for export_name in sorted(bound_names):
                             if export_name.startswith("__") and export_name.endswith("__"):
                                 continue
-                            mod_global = self.state.get_variable(
+                            mod_global = state.get_variable(
                                 module_scope,
                                 module_scope.context,
                                 Variable(name=export_name, kind=VariableKind.GLOBAL),
                             )
-                            self.state._add_var_points_flow(mod_global, target_var)
-                        self.state.register_dynamic_attr_wildcard_reader(base_obj, target_var)
+                            add_flow(mod_global, target_var)
+                        state.register_dynamic_attr_wildcard_reader(base_obj, target_var)
                         if self.builtin_manager is not None:
                             namespace = self.builtin_manager.get_handler().module_namespace(
                                 module_scope
                             )
-                            self.state._add_var_points_flow(
-                                self.state.raw_field(scope, context, namespace, elem()), target_var
-                            )
+                            add_flow(raw_field(scope, context, namespace, _ELEM_FIELD), target_var)
                         self._install_module_getattr(
                             scope, context, base_obj, module_scope, imported_var_name, c.target
                         )
@@ -354,12 +467,12 @@ class _FieldOperationsMixin:
                     # Create variable in module scope for the imported name
                     imported_var = Variable(name=imported_var_name, kind=VariableKind.GLOBAL)
                     # Get the contextualized variable from module scope
-                    module_var = self.state.get_variable(
+                    module_var = state.get_variable(
                         module_scope, module_scope.context, imported_var
                     )
                     # Direct copy: module.var -> local.var (bypass field mechanism)
-                    self.state._add_var_points_flow(module_var, target_var)
-                    if c.field.name not in {"__getattr__", "__class__"}:
+                    add_flow(module_var, target_var)
+                    if field_name not in {"__getattr__", "__class__"}:
                         # PEP 562: a module-level ``__getattr__`` supplies
                         # attributes that are not defined as globals.  A may
                         # analysis cannot prove absence, so always route the
@@ -369,19 +482,21 @@ class _FieldOperationsMixin:
                             context,
                             base_obj,
                             module_scope,
-                            c.field.name,
+                            field_name,
                             c.target,
                         )
                     continue
 
             # Special handling for builtin methods on container objects
-            if c.field and c.field.kind == FieldKind.ATTRIBUTE and c.field.name:
-                if isinstance(base_obj, (GeneratorObject, CoroutineObject)) and c.field.name == (
+            if is_attr_field and field_name:
+                if (
+                    base_type is GeneratorObject or base_type is CoroutineObject
+                ) and field_name == (
                     "cr_frame"
-                    if isinstance(base_obj, CoroutineObject)
+                    if base_type is CoroutineObject
                     else "ag_frame" if base_obj.func_obj.ir.is_async else "gi_frame"
                 ):
-                    frame_scope = self.state.obj_scope.get(base_obj)
+                    frame_scope = state.obj_scope.get(base_obj)
                     if frame_scope is not None:
                         frame = BuiltinInstanceObject(
                             frame_scope.context,
@@ -390,259 +505,228 @@ class _FieldOperationsMixin:
                             ),
                             "frame",
                         )
-                        self.state.obj_scope[frame] = frame_scope
+                        state.obj_scope[frame] = frame_scope
                         self.solver.handle_new_points_to(
-                            target_var, scope, PointsToSet.singleton(frame, arena=self.state.arena)
+                            target_var, scope, singleton(frame, arena=arena)
                         )
                         continue
                 elif (
-                    isinstance(base_obj, BuiltinInstanceObject)
+                    base_type is BuiltinInstanceObject
                     and base_obj.builtin_type == "frame"
-                    and c.field.name in {"f_locals", "f_globals"}
+                    and field_name in {"f_locals", "f_globals"}
                     and self.builtin_manager is not None
                 ):
-                    frame_scope = self.state.obj_scope.get(base_obj)
+                    frame_scope = state.obj_scope.get(base_obj)
                     if frame_scope is not None:
                         handler = self.builtin_manager.get_handler()
                         namespace = (
                             handler.module_namespace(frame_scope.module)
-                            if c.field.name == "f_globals" or frame_scope is frame_scope.module
+                            if field_name == "f_globals" or frame_scope is frame_scope.module
                             else handler.frame_namespace(base_obj, frame_scope)
                         )
                         self.solver.handle_new_points_to(
                             target_var,
                             scope,
-                            PointsToSet.singleton(namespace, arena=self.state.arena),
+                            singleton(namespace, arena=arena),
                         )
                         continue
-                builtin_type = None
-                if isinstance(base_obj, ListObject):
-                    builtin_type = "bytearray" if isinstance(base_obj, ByteArrayObject) else "list"
-                elif isinstance(base_obj, DictObject):
-                    builtin_type = "dict"
-                elif isinstance(base_obj, TupleObject):
-                    builtin_type = "tuple"
-                elif isinstance(base_obj, SetObject):
-                    builtin_type = "frozenset" if isinstance(base_obj, FrozenSetObject) else "set"
-                elif isinstance(base_obj, BuiltinInstanceObject):
-                    builtin_type = base_obj.builtin_type
-                elif isinstance(base_obj, InstanceObject):
-                    builtin_type = self.state.builtin_base_name(base_obj.class_obj)
-                    if builtin_type is None:
-                        self.state.dependencies.subscribe(
-                            ("load-builtin-base", scope, context, c, base_obj),
-                            (("class-variants", base_obj.class_obj),),
-                            lambda scope=scope, context=context, c=c, base_obj=base_obj: (
-                                self._apply_load(
+                builtin_type = exact_builtin_types.get(base_type)
+                if builtin_type is None:
+                    if base_type is BuiltinInstanceObject:
+                        builtin_type = base_obj.builtin_type
+                    elif base_type is InstanceObject:
+                        builtin_type = state.builtin_base_name(base_obj.class_obj)
+                        if builtin_type is None:
+                            state.dependencies.subscribe(
+                                ("load-builtin-base", scope, context, c, base_obj),
+                                (("class-variants", base_obj.class_obj),),
+                                lambda _s=self, scope=scope, context=context, c=c, base_obj=base_obj: (
+                                    _s._apply_load(
+                                        scope,
+                                        _s.state.get_variable(scope, context, c.base),
+                                        c,
+                                        PointsToSet.singleton(base_obj, arena=_s.state.arena),
+                                    )
+                                    if _s.state.builtin_base_name(base_obj.class_obj) is not None
+                                    else None
+                                ),
+                            )
+                    elif base_type is ConstantObject:
+                        cval = base_obj.value
+                        ctype = type(cval)
+                        if ctype is str:
+                            builtin_type = "str"
+                        elif ctype is bytes:
+                            builtin_type = "bytes"
+                        elif ctype is bool:
+                            builtin_type = "bool"
+                        elif ctype is int:
+                            builtin_type = "int"
+                        elif ctype is float:
+                            builtin_type = "float"
+                        elif isinstance(cval, bool):
+                            builtin_type = "bool"
+                        elif isinstance(cval, int):
+                            builtin_type = "int"
+                        elif isinstance(cval, float):
+                            builtin_type = "float"
+                        elif isinstance(cval, bytes):
+                            builtin_type = "bytes"
+                        elif isinstance(cval, str):
+                            builtin_type = "str"
+                    elif base_type is BuiltinFunctionObject:
+                        fn_name = base_obj.function_name
+                        if field_name == "__call__" and fn_name != "type":
+                            worklist_add(
+                                (
                                     scope,
-                                    self.state.get_variable(scope, context, c.base),
-                                    c,
-                                    PointsToSet.singleton(base_obj, arena=self.state.arena),
+                                    NormalNode(target_var),
+                                    singleton(base_obj, arena),
                                 )
-                                if self.state.builtin_base_name(base_obj.class_obj) is not None
-                                else None
-                            ),
-                        )
-                elif base_obj.alloc_site.site_name in BUILTIN_EXCEPTION_NAMES:
-                    builtin_type = base_obj.alloc_site.site_name
-                elif isinstance(base_obj, GeneratorObject):
-                    builtin_type = (
-                        "async_generator" if base_obj.func_obj.ir.is_async else "generator"
-                    )
-                elif isinstance(base_obj, CoroutineObject) or (
-                    isinstance(base_obj, AbstractObject)
-                    and getattr(getattr(base_obj, "alloc_site", None), "kind", None)
-                    is AllocKind.COROUTINE
-                ):
-                    builtin_type = "generator"
-                elif c.field.name == "__call__" and (
-                    isinstance(base_obj, BuiltinMethodObject)
-                    or (
-                        isinstance(base_obj, BuiltinFunctionObject)
-                        and base_obj.function_name != "type"
-                    )
-                    or (
-                        isinstance(base_obj, BuiltinClassObject) and base_obj.builtin_name != "type"
-                    )
-                ):
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            NormalNode(target_var),
-                            PointsToSet.singleton(base_obj, self.state.arena),
-                        )
-                    )
-                    continue
-                elif (
-                    isinstance(base_obj, BuiltinFunctionObject)
-                    and (
-                        (
-                            base_obj.function_name
-                            in (
-                                {"object", "type"}
-                                | self.state.BUILTIN_METHOD_BASES
-                                | {"int", "float", "bool", "complex"}
-                                | BUILTIN_EXCEPTION_NAMES
                             )
-                            and c.field.name
-                            in {"__new__", "__init__", "__class_getitem__", "__or__", "__ror__"}
-                        )
-                        or (base_obj.function_name == "type" and c.field.name == "__call__")
-                        or (
-                            base_obj.function_name
-                            in {"list", "dict", "tuple", "set", "frozenset", "type"}
-                            and c.field.name == "__getitem__"
-                        )
-                        or (
-                            base_obj.function_name in {"object", "type"}
-                            and c.field.name
-                            in {
-                                "__getattribute__",
-                                "__setattr__",
-                                "__delattr__",
-                                "__init_subclass__",
-                            }
-                        )
-                        or (
-                            base_obj.function_name == "dict"
-                            and c.field.name in {"fromkeys", "__init__"}
-                        )
-                        or (
-                            base_obj.function_name in self.state.BUILTIN_METHOD_BASES
-                            and c.field.name
-                            in self.state._get_builtin_methods_for_type(base_obj.function_name)
-                        )
-                    )
-                ) or (
-                    isinstance(base_obj, BuiltinClassObject)
-                    and (
-                        (
-                            base_obj.builtin_name in {"object", "type"}
-                            and c.field.name
-                            in {
-                                "__new__",
-                                "__init__",
-                                "__getattribute__",
-                                "__setattr__",
-                                "__delattr__",
-                                "__init_subclass__",
-                                "__or__",
-                                "__ror__",
-                            }
-                        )
-                        or (
-                            base_obj.builtin_name == "type"
-                            and c.field.name
-                            in {"__call__", "__new__", "__init__", "__or__", "__ror__"}
-                        )
-                        or (
-                            base_obj.builtin_name
-                            in (
-                                self.state.BUILTIN_METHOD_BASES
-                                | {"int", "float", "bool", "complex"}
-                                | BUILTIN_EXCEPTION_NAMES
+                            continue
+                        if (
+                            (
+                                fn_name in builtin_type_names
+                                and field_name in _BUILTIN_LIFECYCLE_ATTRS
                             )
-                            and (
-                                c.field.name
-                                in {"__new__", "__init__", "__class_getitem__", "__or__", "__ror__"}
-                                or (
-                                    base_obj.builtin_name in self.state.BUILTIN_METHOD_BASES
-                                    and c.field.name
-                                    in self.state._get_builtin_methods_for_type(
-                                        base_obj.builtin_name
+                            or (fn_name == "type" and field_name == "__call__")
+                            or (fn_name in _CONTAINER_GETITEM_TYPES and field_name == "__getitem__")
+                            or (
+                                fn_name in _TYPE_OR_OBJECT and field_name in _OBJECT_TYPE_HOOK_ATTRS
+                            )
+                            or (fn_name == "dict" and field_name in _DICT_CLASS_ATTRS)
+                            or (
+                                fn_name in method_bases
+                                and field_name in get_builtin_methods(fn_name)
+                            )
+                        ):
+                            resolved_method_name = (
+                                "__class_getitem__"
+                                if field_name == "__getitem__" and fn_name == "type"
+                                else field_name
+                            )
+                            method_obj = BuiltinMethodObject(
+                                context=context,
+                                alloc_site=AllocSite(
+                                    stmt=f"<builtin_method:{resolved_method_name}>",
+                                    kind=AllocKind.BUILTIN,
+                                ),
+                                method_name=resolved_method_name,
+                                receiver=base_obj,
+                                receiver_var=c.base,
+                            )
+                            worklist_add(
+                                (
+                                    scope,
+                                    NormalNode(target_var),
+                                    singleton(method_obj, arena),
+                                )
+                            )
+                            continue
+                    elif base_type is BuiltinClassObject:
+                        bc_name = base_obj.builtin_name
+                        if field_name == "__call__" and bc_name != "type":
+                            worklist_add(
+                                (
+                                    scope,
+                                    NormalNode(target_var),
+                                    singleton(base_obj, arena),
+                                )
+                            )
+                            continue
+                        if (
+                            (
+                                bc_name in _TYPE_OR_OBJECT
+                                and field_name in _BUILTIN_CLASS_OBJ_TYPE_ATTRS
+                            )
+                            or (bc_name == "type" and field_name in _BUILTIN_CLASS_TYPE_ATTRS)
+                            or (
+                                bc_name in method_or_exc_names
+                                and (
+                                    field_name in _BUILTIN_LIFECYCLE_ATTRS
+                                    or (
+                                        bc_name in method_bases
+                                        and field_name in get_builtin_methods(bc_name)
                                     )
                                 )
                             )
+                        ):
+                            method_obj = BuiltinMethodObject(
+                                context=context,
+                                alloc_site=AllocSite(
+                                    stmt=f"<builtin_method:{field_name}>",
+                                    kind=AllocKind.BUILTIN,
+                                ),
+                                method_name=field_name,
+                                receiver=base_obj,
+                                receiver_var=c.base,
+                            )
+                            worklist_add(
+                                (
+                                    scope,
+                                    NormalNode(target_var),
+                                    singleton(method_obj, arena),
+                                )
+                            )
+                            continue
+                    elif field_name == "__call__" and base_type is BuiltinMethodObject:
+                        worklist_add(
+                            (
+                                scope,
+                                NormalNode(target_var),
+                                singleton(base_obj, arena),
+                            )
                         )
-                    )
-                ):
-                    # ``object.__new__(cls)`` / ``type.__new__(...)`` / ``type.__call__(...)`` /
-                    # unbound builtin container methods / PEP 585 & PEP 604 hooks.
-                    resolved_method_name = (
-                        "__class_getitem__"
-                        if isinstance(base_obj, BuiltinFunctionObject)
-                        and c.field.name == "__getitem__"
-                        and base_obj.function_name == "type"
-                        else c.field.name
-                    )
-                    method_obj = BuiltinMethodObject(
-                        context=context,
-                        alloc_site=AllocSite(
-                            stmt=f"<builtin_method:{resolved_method_name}>",
-                            kind=AllocKind.BUILTIN,
-                        ),
-                        method_name=resolved_method_name,
-                        receiver=base_obj,
-                        receiver_var=c.base,
-                    )
-                    self.state._worklist.add(
-                        (
-                            scope,
-                            NormalNode(target_var),
-                            PointsToSet.singleton(method_obj, self.state.arena),
+                        continue
+                    elif base_obj.alloc_site.site_name in BUILTIN_EXCEPTION_NAMES:
+                        builtin_type = base_obj.alloc_site.site_name
+                    elif base_type is GeneratorObject:
+                        builtin_type = (
+                            "async_generator" if base_obj.func_obj.ir.is_async else "generator"
                         )
-                    )
-                    continue
-                elif isinstance(base_obj, AbstractObject) and (
-                    getattr(getattr(base_obj, "alloc_site", None), "kind", None)
-                    in (AllocKind.INTEGER, AllocKind.FLOAT, AllocKind.BOOLEAN)
-                ):
-                    # Numeric results (``len(x)``, ``3``, ``2.5``, ``True``)
-                    # must expose their arithmetic dunders; otherwise
-                    # ``n - 1`` produced an empty points-to set.
-                    builtin_type = {
-                        AllocKind.INTEGER: "int",
-                        AllocKind.FLOAT: "float",
-                        AllocKind.BOOLEAN: "bool",
-                    }[base_obj.alloc_site.kind]
-                elif isinstance(base_obj, ConstantObject) and isinstance(
-                    base_obj.value, (int, float)
-                ):
-                    if isinstance(base_obj.value, bool):
-                        builtin_type = "bool"
-                    elif isinstance(base_obj.value, int):
-                        builtin_type = "int"
-                    else:
-                        builtin_type = "float"
-                elif isinstance(base_obj, ConstantObject) and isinstance(
-                    base_obj.value, (str, bytes)
-                ):
-                    # String/bytes literals must expose their method tables;
-                    # otherwise ``s.split(",")`` or ``b"\x00" * 32`` was unresolved.
-                    builtin_type = "bytes" if isinstance(base_obj.value, bytes) else "str"
-                elif (
-                    isinstance(base_obj, BuiltinInstanceObject)
-                    and base_obj.builtin_type in self.state._BUILTIN_METHODS_BY_TYPE
-                ):
-                    builtin_type = base_obj.builtin_type
-                elif (
-                    isinstance(base_obj, AbstractObject)
-                    and base_obj.alloc_site.kind is AllocKind.STRING
-                ):
-                    builtin_type = "str"
+                    elif base_type is CoroutineObject or (
+                        base_obj.alloc_site.kind is AllocKind.COROUTINE
+                    ):
+                        builtin_type = "generator"
+                    elif base_obj.alloc_site.kind in _ALLOC_KIND_NUMERIC_TYPES:
+                        # Numeric results (``len(x)``, ``3``, ``2.5``, ``True``)
+                        # must expose their arithmetic dunders; otherwise
+                        # ``n - 1`` produced an empty points-to set.
+                        builtin_type = _ALLOC_KIND_NUMERIC_TYPES[base_obj.alloc_site.kind]
+                    elif base_obj.alloc_site.kind is AllocKind.STRING:
+                        builtin_type = "str"
+                    elif isinstance(base_obj, ListObject):
+                        builtin_type = (
+                            "bytearray" if isinstance(base_obj, ByteArrayObject) else "list"
+                        )
+                    elif isinstance(base_obj, SetObject):
+                        builtin_type = (
+                            "frozenset" if isinstance(base_obj, FrozenSetObject) else "set"
+                        )
 
                 if builtin_type:
-                    builtin_methods = self.state._get_builtin_methods_for_type(builtin_type)
-                    if c.field.name in builtin_methods:
+                    builtin_methods = get_builtin_methods(builtin_type)
+                    if field_name in builtin_methods:
                         method_alloc = AllocSite(
-                            stmt=f"<builtin_method:{c.field.name}>",
+                            stmt=f"<builtin_method:{field_name}>",
                             kind=AllocKind.BUILTIN,
                         )
                         method_obj = BuiltinMethodObject(
                             context=context,
                             alloc_site=method_alloc,
-                            method_name=c.field.name,
+                            method_name=field_name,
                             receiver=base_obj,
                             receiver_var=c.base,
                         )
-                        self.state._worklist.add(
+                        worklist_add(
                             (
                                 scope,
                                 NormalNode(target_var),
-                                PointsToSet.singleton(method_obj, self.state.arena),
+                                singleton(method_obj, arena),
                             )
                         )
-                        if not isinstance(base_obj, InstanceObject):
+                        if base_type is not InstanceObject:
                             continue
 
                 if self.processor.handle_field_read(
@@ -650,7 +734,7 @@ class _FieldOperationsMixin:
                     scope,
                     context,
                     base_obj,
-                    c.field,
+                    field,
                     target_var,
                 ):
                     continue
@@ -659,16 +743,16 @@ class _FieldOperationsMixin:
                     scope,
                     context,
                     base_obj,
-                    c.field,
+                    field,
                     target_var,
                 ):
                     continue
 
-            if isinstance(base_obj, MethodObject) and c.field.kind is FieldKind.ATTRIBUTE:
+            if base_type is MethodObject and is_attr_field:
                 base_obj = default_owner(base_obj)
-                self.state.register_dynamic_attr_reader(scope, context, base_obj, target_var)
-            field_access = self.state.raw_field(scope, context, base_obj, c.field)
-            self.state._add_var_points_flow(field_access, target_var)
+                register_dyn(scope, context, base_obj, target_var)
+            field_access = raw_field(scope, context, base_obj, field)
+            add_flow(field_access, target_var)
 
     def _apply_store(
         self, scope: "Scope", variable: "Ctx", c: "StoreConstraint", pts: "PointsToSet"
@@ -757,6 +841,17 @@ class _FieldOperationsMixin:
             ):
                 self._watch_hashable_store(scope, context, c, source_var, base_obj)
 
+    def _dispatch_hashable_store(
+        self,
+        scope: "Scope",
+        c: "StoreConstraint",
+        container: AbstractObject,
+        obj: AbstractObject,
+    ) -> None:
+        if self.builtin_manager is not None:
+            self.builtin_manager.get_handler().watch_key_comparisons(scope, container)
+        self.solver.special_methods.probe(scope, obj, c.source, "__hash__", c.site)
+
     def _watch_hashable_store(
         self,
         scope: "Scope",
@@ -766,16 +861,15 @@ class _FieldOperationsMixin:
         container: AbstractObject,
     ) -> None:
         """Invoke user-defined ``__hash__`` when instances are used as dict keys or set elements."""
-
-        def dispatch(obj):
-            if self.builtin_manager is not None:
-                self.builtin_manager.get_handler().watch_key_comparisons(scope, container)
-            self.solver.special_methods.probe(scope, obj, c.source, "__hash__", c.site)
-
+        dep_key = ("hashable-store", scope, context, c, container)
+        if dep_key in self.state.dependencies._dependencies:
+            return
         self.state.on_each_object(
-            ("hashable-store", scope, context, c, container),
+            dep_key,
             source_ctx,
-            dispatch,
+            lambda obj, _s=self, _sc=scope, _c=c, _ct=container: _s._dispatch_hashable_store(
+                _sc, _c, _ct, obj
+            ),
             obj_types=InstanceObject,
             immediate=True,
         )

@@ -23,6 +23,8 @@ from ..variable import Variable, VariableKind
 if TYPE_CHECKING:
     from ..solver import PointerSolver
 
+_ATTR_CLASS = attr("__class__")
+
 
 class SpecialMethods:
     def __init__(self, solver: "PointerSolver"):
@@ -155,9 +157,7 @@ class SpecialMethods:
                     and self._defines_bool(variant.metaclass.target)
                     for variant in variants
                 ):
-                    assigned = state.raw_field(
-                        obj.container_scope, obj.context, obj, attr("__class__")
-                    )
+                    assigned = state.raw_field(obj.container_scope, obj.context, obj, _ATTR_CLASS)
                     if not state.get_points_to(assigned):
                         state.dependencies.subscribe_once_nonempty(
                             ("truth-reassigned", key, obj), (assigned,), lambda: dispatch(obj)
@@ -169,7 +169,7 @@ class SpecialMethods:
                 and self._defines_bool(obj.class_obj)
             ):
                 assigned = state.raw_field(
-                    obj.class_obj.container_scope, obj.context, obj, attr("__class__")
+                    obj.class_obj.container_scope, obj.context, obj, _ATTR_CLASS
                 )
                 if not state.get_points_to(assigned):
                     state.dependencies.subscribe_once_nonempty(
@@ -227,6 +227,47 @@ class SpecialMethods:
             call_site,
         )
 
+    def _dispatch_scheduled_callee(
+        self,
+        scope,
+        context,
+        key_,
+        key_tok_box,
+        args_factory,
+        kwargs,
+        target,
+        call_site,
+        callee_filter,
+        callee,
+    ) -> None:
+        if callee_filter is not None and not callee_filter(callee):
+            return
+        key_tok = key_tok_box[0]
+        if key_tok is None:
+            key_tok = stable_token(key_)
+            key_tok_box[0] = key_tok
+        isolated = Variable(
+            name=f"$optional_callee@{key_tok}@{stable_token(callee)}",
+            kind=VariableKind.TEMPORARY,
+        )
+        state = self.state
+        isolated_ctx = state.get_variable(scope, context, isolated)
+        solver = self.solver
+        solver.handle_new_points_to(
+            isolated_ctx, scope, PointsToSet.singleton(callee, arena=state.arena)
+        )
+        solver.add_constraint(
+            scope,
+            context,
+            CallConstraint(
+                callee=isolated,
+                args=tuple(args_factory(callee)),
+                kwargs=tuple(kwargs),
+                target=target,
+                call_site=call_site,
+            ),
+        )
+
     def schedule(
         self,
         scope,
@@ -240,27 +281,15 @@ class SpecialMethods:
         *,
         callee_filter=None,
     ) -> None:
-        def dispatch_callee(callee) -> None:
-            if callee_filter is not None and not callee_filter(callee):
-                return
-            isolated = Variable(
-                name=f"$optional_callee@{stable_token(key_)}@{stable_token(callee)}",
-                kind=VariableKind.TEMPORARY,
-            )
-            isolated_ctx = self.state.get_variable(scope, context, isolated)
-            self.solver.handle_new_points_to(
-                isolated_ctx, scope, PointsToSet.singleton(callee, arena=self.state.arena)
-            )
-            self.solver.add_constraint(
-                scope,
-                context,
-                CallConstraint(
-                    callee=isolated,
-                    args=tuple(args_factory(callee)),
-                    kwargs=tuple(kwargs),
-                    target=target,
-                    call_site=call_site,
-                ),
-            )
-
-        self.state.on_each_object(("optional-call", key_), callee_ctx, dispatch_callee)
+        sub_key = ("optional-call", key_)
+        state = self.state
+        if sub_key in state.dependencies._dependencies:
+            return
+        tok_box = [None]
+        state.on_each_object(
+            sub_key,
+            callee_ctx,
+            lambda callee, _s=self, _sc=scope, _cx=context, _k=key_, _tb=tok_box, _af=args_factory, _kw=kwargs, _tg=target, _cs=call_site, _cf=callee_filter: _s._dispatch_scheduled_callee(
+                _sc, _cx, _k, _tb, _af, _kw, _tg, _cs, _cf, callee
+            ),
+        )

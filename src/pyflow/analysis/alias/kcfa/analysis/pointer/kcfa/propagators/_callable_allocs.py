@@ -31,6 +31,8 @@ from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
 
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
+
 
 class _CallableAllocMixin:
     """Function and bound/unbound method closure allocation."""
@@ -40,31 +42,43 @@ class _CallableAllocMixin:
             return ir_func.get_free_vars()
         return set()
 
-    def _function_binders(self, ir_func: Any) -> Set[str]:
-        if isinstance(ir_func, IRScopeGraph):
-            return {
+    def _function_binders(self, ir_func: Any) -> frozenset[str]:
+        if type(ir_func) is IRScopeGraph or isinstance(ir_func, IRScopeGraph):
+            cache = self.__dict__.get("_ir_function_binders_cache")
+            if cache is None:
+                cache = {}
+                self._ir_function_binders_cache = cache
+            cached = cache.get(ir_func)
+            if cached is not None:
+                return cached
+            lexical = ir_func.lexical
+            binders = frozenset(
                 name
-                for name in (ir_func.get_locals() | ir_func.get_arg_names())
+                for group in (lexical.locals, lexical.arg_names)
+                for name in group
                 if name and name.isidentifier()
-            }
-        return set()
+            )
+            cache[ir_func] = binders
+            return binders
+        return _EMPTY_FROZENSET
 
     def _resolve_outer_var_kind(self, scope: "Scope", var_name: str) -> VariableKind:
-        stmt = getattr(scope, "stmt", None)
+        stmt = scope.stmt
         if isinstance(stmt, IRModule) or (
             isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "module"
         ):
             return VariableKind.GLOBAL
         if isinstance(stmt, IRScopeGraph) and stmt.lexical.kind == "function":
-            if var_name in stmt.get_global_vars():
+            lexical = stmt.lexical
+            if var_name in lexical.globals:
                 return VariableKind.GLOBAL
-            if var_name in stmt.get_nonlocal_vars():
+            if var_name in lexical.nonlocals:
                 return VariableKind.NONLOCAL
             if var_name in self._function_binders(stmt):
                 return VariableKind.LOCAL
-            if var_name in stmt.get_cell_vars():
+            if var_name in lexical.cell_vars:
                 return VariableKind.CELL
-            if var_name in stmt.get_free_vars():
+            if var_name in lexical.free_vars:
                 return VariableKind.LOCAL
             return VariableKind.GLOBAL
         return VariableKind.LOCAL
@@ -219,30 +233,43 @@ class _CallableAllocMixin:
 
         cell_vars = {}
         if isinstance(ir_func, IRScopeGraph):
-            cell_var_names = (
-                set(ir_func.get_cell_vars())
-                | set(ir_func.get_free_vars())
-                | self._infer_free_globals(ir_func, scope.module)
-            )
+            lexical = ir_func.lexical
+            free_globals = self._infer_free_globals(ir_func, scope.module)
+            if free_globals:
+                cell_var_names = lexical.cell_vars | lexical.free_vars | free_globals
+            else:
+                cell_var_names = lexical.cell_vars | lexical.free_vars
         else:
             cell_var_names = set(ir_func.get_cell_vars())
             if not cell_var_names:
                 cell_var_names = self._infer_free_vars(ir_func)
-        cell_var_names.difference_update(self._function_binders(ir_func))
+        binders = self._function_binders(ir_func)
+        if binders:
+            cell_var_names = cell_var_names - binders
         for var_name in cell_var_names:
             var_kind = self._resolve_outer_var_kind(closure_scope, var_name)
             var = self.variable_factory.make_variable(var_name, var_kind)
             cell_vars[var_name] = self.state.get_variable(closure_scope, closure_context, var)
         self.state.set_cell_vars(obj, cell_vars)
 
+        global_src = (
+            ir_func.lexical.globals
+            if isinstance(ir_func, IRScopeGraph)
+            else ir_func.get_global_vars()
+        )
         global_vars = {}
-        for var_name in ir_func.get_global_vars():
+        for var_name in global_src:
             var = self.variable_factory.make_variable(var_name, VariableKind.GLOBAL)
             global_vars[var_name] = self.state.get_variable(closure_scope, closure_context, var)
         self.state.set_global_vars(obj, global_vars)
 
+        nonlocal_src = (
+            ir_func.lexical.nonlocals
+            if isinstance(ir_func, IRScopeGraph)
+            else ir_func.get_nonlocal_vars()
+        )
         nonlocal_vars = {}
-        for var_name in ir_func.get_nonlocal_vars():
+        for var_name in nonlocal_src:
             binding = self._resolve_nonlocal_binding(scope, var_name)
             if binding is not None:
                 nonlocal_vars[var_name] = binding

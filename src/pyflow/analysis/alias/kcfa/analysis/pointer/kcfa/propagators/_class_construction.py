@@ -53,6 +53,22 @@ from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
 
+_ENUM_BASE_NAMES = frozenset({"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"})
+_ATTR_PREPARE = attr("__prepare__")
+_ATTR_NEW = attr("__new__")
+_ATTR_INIT = attr("__init__")
+_ATTR_SET_NAME = attr("__set_name__")
+_ATTR_INIT_SUBCLASS = attr("__init_subclass__")
+
+
+def _allow_set_name_callee(callee: Any) -> bool:
+    return not (
+        type(callee) is MethodObject
+        and callee.instance_obj is None
+        and not callee.ir.is_class_method
+        and not callee.ir.is_static_method
+    )
+
 
 class _ClassConstructionMixin:
     """Class allocation, enum members, slots, metaclass/owner hooks, and class namespaces."""
@@ -90,22 +106,23 @@ class _ClassConstructionMixin:
         cls_context = self.context_selector.select_alloc_context(context, obj)
 
         # process cell vars into the closure
+        lexical = ir_cls.lexical
         cell_vars = {}
-        for var_name in ir_cls.get_cell_vars():
+        for var_name in lexical.cell_vars:
             var = self.variable_factory.make_variable(var_name, VariableKind.CELL)
             cell_vars[var_name] = self.state.get_variable(scope, context, var)
         self.state.set_cell_vars(obj, cell_vars)
 
         # collect global vars into the closure
         global_vars = {}
-        for var_name in ir_cls.get_global_vars():
+        for var_name in lexical.globals:
             var = self.variable_factory.make_variable(var_name, VariableKind.GLOBAL)
             global_vars[var_name] = self.state.get_variable(scope, context, var)
         self.state.set_global_vars(obj, global_vars)
 
         # collect nonlocal vars into the closure
         nonlocal_vars = {}
-        for var_name in ir_cls.get_nonlocal_vars():
+        for var_name in lexical.nonlocals:
             var = self.variable_factory.make_variable(var_name, VariableKind.NONLOCAL)
             nonlocal_vars[var_name] = self.state.get_variable(scope, context, var)
         self.state.set_nonlocal_vars(obj, nonlocal_vars)
@@ -121,17 +138,24 @@ class _ClassConstructionMixin:
         for constraint in self.ir_translator.translate_class(ir_cls):
             self.add_constraint(ctx_scope, cls_context, constraint)
 
+        definitely_declared = lexical.definitely_declared_names
+        state = self.state
+        get_field = state.get_field
+        mark_presence = state.mark_field_presence
+        get_var = state.get_variable
+        add_flow = state._add_var_points_flow
+        debug_inheritance = self.config.debug_inheritance
         for inner_var in self.ir_translator.get_class_used_variables(ir_cls):
             field = attr(inner_var.name)
-            ctx_field = self.state.get_field(scope, context, obj, field)
-            self.state.mark_field_presence(
+            ctx_field = get_field(scope, context, obj, field)
+            mark_presence(
                 obj,
                 field,
-                must_exist=inner_var.name in ir_cls.get_definitely_declared_names(),
+                must_exist=inner_var.name in definitely_declared,
             )
-            ctx_inner_var = self.state.get_variable(ctx_scope, cls_context, inner_var)
-            self.state._add_var_points_flow(ctx_inner_var, ctx_field)
-            if self.config.debug_inheritance:
+            ctx_inner_var = get_var(ctx_scope, cls_context, inner_var)
+            add_flow(ctx_inner_var, ctx_field)
+            if debug_inheritance:
                 logger.info(
                     f"[CLASS] Storing field {obj.alloc_site.stmt.name}.{inner_var.name}: {ctx_inner_var} -> {ctx_field}"
                 )
@@ -142,85 +166,129 @@ class _ClassConstructionMixin:
         if self._is_namedtuple_class(obj):
             self._install_namedtuple_metadata(obj, ctx_scope, cls_context)
         self._install_enum_members(obj, ctx_scope, cls_context)
-        self.state.refresh_class_variants(obj)
+        state.refresh_class_variants(obj)
+
+        result_var = c.target
+        refresh_cb = lambda _s=self, _sc=scope, _cx=context, _o=obj, _t=result_var: (
+            _s._refresh_class_construction(_sc, _cx, _o, _t)
+        )
+        subscribe = state.dependencies.subscribe
 
         meta_sources = tuple(
-            self.state.get_variable(scope, context, meta_var)
-            for meta_var in obj.metaclass_variables
+            get_var(scope, context, meta_var) for meta_var in obj.metaclass_variables
         )
         if meta_sources:
-            self.state.dependencies.subscribe(
+            subscribe(
                 ("class-variant-metaclass", obj),
                 meta_sources,
-                lambda: self._refresh_class_construction(scope, context, obj, c.target),
+                refresh_cb,
             )
 
         effective_sources = tuple(
-            self.state.get_variable(scope, context, base_var)
-            for base_var in obj.effective_base_variables
+            get_var(scope, context, base_var) for base_var in obj.effective_base_variables
         )
         if effective_sources:
-            self.state.dependencies.subscribe(
+            subscribe(
                 ("class-construction-bases", obj),
                 effective_sources,
-                lambda: self._refresh_class_construction(scope, context, obj, c.target),
+                refresh_cb,
             )
 
-        self.state.dependencies.subscribe(
+        subscribe(
             ("class-construction-variants", obj),
             (("class-variants", obj),),
-            lambda: self._refresh_class_construction(scope, context, obj, c.target),
+            refresh_cb,
         )
 
-        self._refresh_class_construction(scope, context, obj, c.target)
+        self._refresh_class_construction(scope, context, obj, result_var)
 
         return obj
 
+    def _get_parent_load_attrs(self, parent_canon: IRScopeGraph) -> dict:
+        cache = self.__dict__.get("_parent_load_attrs_cache")
+        if cache is None:
+            cache = {}
+            self._parent_load_attrs_cache = cache
+        load_attrs = cache.get(parent_canon)
+        if load_attrs is None:
+            load_attrs = {}
+            for blk in parent_canon.blocks:
+                for ins in blk.instrs:
+                    if type(ins) is LoadAttr:
+                        load_attrs[ins.target] = ins.attr
+            cache[parent_canon] = load_attrs
+        return load_attrs
+
     def _is_enum_class(self, class_obj: ClassObject, _seen=None) -> bool:
         """Whether ``class_obj`` directly or indirectly inherits from an enum base."""
+        known_enums = self.__dict__.get("_known_enum_classes")
+        if known_enums is None:
+            known_enums = set()
+            self._known_enum_classes = known_enums
+        if class_obj in known_enums:
+            return True
+        if _seen is not None and class_obj in _seen:
+            return False
+        stmt = class_obj.alloc_site.stmt
+        if not isinstance(stmt, IRScopeGraph) or stmt.class_meta is None:
+            return False
+        bases = stmt.class_meta.bases
+        if bases:
+            enum_bases = _ENUM_BASE_NAMES
+            needs_load_attrs = False
+            for base_op, _ in bases:
+                if type(base_op) is Reg or isinstance(base_op, Reg):
+                    if base_op.name in enum_bases:
+                        known_enums.add(class_obj)
+                        return True
+                    needs_load_attrs = True
+            if needs_load_attrs:
+                parent_scope = class_obj.container_scope
+                parent_ir = getattr(parent_scope, "stmt", None)
+                parent_canon = (
+                    parent_ir
+                    if isinstance(parent_ir, IRScopeGraph)
+                    else (
+                        self.state.scope_manager.get_ir(parent_ir, "canonical_ir")
+                        if parent_ir is not None
+                        else None
+                    )
+                )
+                if isinstance(parent_canon, IRScopeGraph):
+                    load_attrs = self._get_parent_load_attrs(parent_canon)
+                    if load_attrs:
+                        for base_op, _ in bases:
+                            if (
+                                type(base_op) is Reg or isinstance(base_op, Reg)
+                            ) and load_attrs.get(base_op) in enum_bases:
+                                known_enums.add(class_obj)
+                                return True
+        base_variables = class_obj.base_variables
+        variants = self.state.class_variants(class_obj)
+        if not base_variables and not variants:
+            return False
         if _seen is None:
             _seen = set()
-        if class_obj in _seen:
-            return False
         _seen.add(class_obj)
-        stmt = class_obj.alloc_site.stmt
-        enum_bases = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
-        if isinstance(stmt, IRScopeGraph) and stmt.class_meta is not None:
-            parent_scope = getattr(class_obj, "container_scope", None)
-            parent_ir = getattr(parent_scope, "stmt", None)
-            parent_canon = (
-                parent_ir
-                if isinstance(parent_ir, IRScopeGraph)
-                else (
-                    self.state.scope_manager.get_ir(parent_ir, "canonical_ir")
-                    if parent_ir is not None
-                    else None
-                )
-            )
-            load_attrs = {}
-            if isinstance(parent_canon, IRScopeGraph):
-                for _, ins in parent_canon.iter_instrs():
-                    if isinstance(ins, LoadAttr):
-                        load_attrs[ins.target] = ins.attr
-            for base_op, _ in stmt.class_meta.bases:
-                if isinstance(base_op, Reg):
-                    if base_op.name in enum_bases or load_attrs.get(base_op) in enum_bases:
-                        return True
-        else:
-            return False
-        for base_var in class_obj.base_variables:
+        enum_bases = _ENUM_BASE_NAMES
+        state = self.state
+        if base_variables:
             scope = class_obj.container_scope
-            base_ctx = self.state.get_variable(scope, scope.context, base_var)
-            for base_obj in self.state.get_points_to(base_ctx):
-                if isinstance(base_obj, ClassObject):
-                    name = base_obj.ir.get_qualname().rsplit(".", 1)[-1]
-                    if name in enum_bases or self._is_enum_class(base_obj, _seen):
-                        return True
-        for variant in self.state.class_variants(class_obj):
+            scope_ctx = scope.context
+            for base_var in base_variables:
+                base_ctx = state.get_variable(scope, scope_ctx, base_var)
+                for base_obj in state.get_points_to(base_ctx):
+                    if type(base_obj) is ClassObject or isinstance(base_obj, ClassObject):
+                        name = base_obj.ir.get_qualname().rsplit(".", 1)[-1]
+                        if name in enum_bases or self._is_enum_class(base_obj, _seen):
+                            known_enums.add(class_obj)
+                            return True
+        for variant in variants:
             for ref in variant.mro[1:]:
                 if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
                     name = ref.target.ir.get_qualname().rsplit(".", 1)[-1]
                     if name in enum_bases or self._is_enum_class(ref.target, _seen):
+                        known_enums.add(class_obj)
                         return True
         return False
 
@@ -270,8 +338,9 @@ class _ClassConstructionMixin:
             if type_ref.kind is not TypeRefKind.USER:
                 continue
             target = type_ref.target
-            if isinstance(target, ClassObject) and "__new__" in (
-                target.ir.get_definitely_declared_names()
+            if (
+                isinstance(target, ClassObject)
+                and "__new__" in target.ir.lexical.definitely_declared_names
             ):
                 return True
         return False
@@ -813,20 +882,20 @@ class _ClassConstructionMixin:
                     if m_scope is not None:
                         meta_method_fields.append(
                             self.state.raw_field(
-                                m_scope, m_ref.target.context, m_ref.target, attr("__prepare__")
+                                m_scope, m_ref.target.context, m_ref.target, _ATTR_PREPARE
                             )
                         )
                         meta_method_fields.append(
                             self.state.raw_field(
-                                m_scope, m_ref.target.context, m_ref.target, attr("__new__")
+                                m_scope, m_ref.target.context, m_ref.target, _ATTR_NEW
                             )
                         )
             if meta_method_fields:
                 self.state.dependencies.subscribe(
                     ("class-meta-methods", class_obj, variant),
                     tuple(meta_method_fields),
-                    lambda: self._install_class_variant_hooks(
-                        scope, context, class_obj, result_var, variant
+                    lambda _s=self, _sc=scope, _cx=context, _co=class_obj, _rv=result_var, _v=variant: (
+                        _s._install_class_variant_hooks(_sc, _cx, _co, _rv, _v)
                     ),
                     run_initial=False,
                 )
@@ -841,9 +910,9 @@ class _ClassConstructionMixin:
                 scope,
                 context,
                 owner=meta_obj,
-                field=attr("__prepare__"),
+                field=_ATTR_PREPARE,
                 key_=("class-prepare", class_obj, variant),
-                args_factory=lambda _callee: (name_var, bases_var),
+                args_factory=lambda _callee, _a=(name_var, bases_var): _a,
                 kwargs=class_obj.class_keyword_variables,
                 target=prepare_result,
                 call_site=CallSite(
@@ -859,11 +928,13 @@ class _ClassConstructionMixin:
             self.state.dependencies.subscribe(
                 ("prepared-namespace-result", class_obj, variant),
                 (prepared_ctx,),
-                lambda: self._populate_class_namespace_objects(
-                    scope,
-                    context,
-                    class_obj,
-                    self.state.get_points_to(prepared_ctx),
+                lambda _s=self, _sc=scope, _cx=context, _co=class_obj, _pc=prepared_ctx: (
+                    _s._populate_class_namespace_objects(
+                        _sc,
+                        _cx,
+                        _co,
+                        _s.state.get_points_to(_pc),
+                    )
                 ),
             )
 
@@ -878,9 +949,9 @@ class _ClassConstructionMixin:
                 scope,
                 context,
                 owner=meta_obj,
-                field=attr("__new__"),
+                field=_ATTR_NEW,
                 key_=("class-metaclass-new", class_obj, variant),
-                args_factory=lambda _callee: (meta_var, name_var, bases_var, prepare_result),
+                args_factory=lambda _callee, _a=(meta_var, name_var, bases_var, prepare_result): _a,
                 # Class keywords are also passed to ``__init_subclass__``.
                 # Forward them to ``__new__`` only when they do not collide
                 # with its positional parameter names: a class keyword such as
@@ -950,14 +1021,14 @@ class _ClassConstructionMixin:
                 scope,
                 context,
                 owner=meta_obj,
-                field=attr("__init__"),
+                field=_ATTR_INIT,
                 key_=("class-metaclass-init", class_obj, variant),
-                args_factory=lambda _callee: (
+                args_factory=lambda _callee, _a=(
                     created_class_var,
                     name_var,
                     bases_var,
                     prepare_result,
-                ),
+                ): _a,
                 kwargs=self._metaclass_keyword_arguments(meta_obj, "__init__", class_obj),
                 target=None,
                 call_site=CallSite(
@@ -977,9 +1048,10 @@ class _ClassConstructionMixin:
             ):
                 continue
             target = type_ref.target
+            lexical = target.ir.lexical
             if (
-                method_name in target.ir.get_definitely_declared_names()
-                or method_name in target.ir.lexical.locals
+                method_name in lexical.definitely_declared_names
+                or method_name in lexical.locals
                 or bool(self.state.raw_field_points_to(target, attr(method_name)))
             ):
                 return True
@@ -991,100 +1063,103 @@ class _ClassConstructionMixin:
         context: "AbstractContext",
         class_obj: "ClassObject",
     ) -> None:
-        if class_obj in self._installed_class_owner_hooks:
+        installed_hooks = self._installed_class_owner_hooks
+        if class_obj in installed_hooks:
             return
-        self._installed_class_owner_hooks.add(class_obj)
+        installed_hooks.add(class_obj)
+        state = self.state
+        cls_ir = class_obj.ir
+        cls_token = stable_token(cls_ir)
+        cls_qualname = cls_ir.get_qualname()
+        class_scope = state.get_internal_scope(class_obj)
+        class_ctx = class_obj.context
+        get_variable = state.get_variable
+        add_constraint = self.add_constraint
+        schedule = self.solver.special_methods.schedule
+        set_name_attr = _ATTR_SET_NAME
         owner_var = self._class_object_variable(scope, context, class_obj, "class_hook_owner")
-        for index, inner_var in enumerate(
-            self.ir_translator.get_class_used_variables(class_obj.ir)
-        ):
+        for index, inner_var in enumerate(self.ir_translator.get_class_used_variables(cls_ir)):
             method_var = Variable(
-                name=(f"$set_name@{stable_token(class_obj.ir)}@" f"{stable_token(inner_var)}"),
+                name=f"$set_name@{cls_token}@{stable_token(inner_var)}",
                 kind=VariableKind.TEMPORARY,
             )
-            self.add_constraint(
-                self.state.get_internal_scope(class_obj),
-                class_obj.context,
+            add_constraint(
+                class_scope,
+                class_ctx,
                 LoadConstraint(
                     base=inner_var,
-                    field=attr("__set_name__"),
+                    field=set_name_attr,
                     target=method_var,
                 ),
             )
             name_var = self._constant_string_variable(
                 scope,
                 context,
-                f"$set_name_field@{stable_token(class_obj.ir)}@{index}",
+                f"$set_name_field@{cls_token}@{index}",
                 inner_var.name,
             )
-            method_ctx = self.state.get_variable(
-                self.state.get_internal_scope(class_obj),
-                class_obj.context,
+            method_ctx = get_variable(
+                class_scope,
+                class_ctx,
                 method_var,
             )
-            self.solver.special_methods.schedule(
+            schedule(
                 scope,
                 context,
                 method_ctx,
                 ("set-name", class_obj, inner_var),
-                lambda _callee, owner_var=owner_var, name_var=name_var: (owner_var, name_var),
+                lambda _callee, _args=(owner_var, name_var): _args,
                 (),
                 None,
                 CallSite(
-                    statement=class_obj.ir,
-                    scope_name=class_obj.ir.get_qualname(),
+                    statement=cls_ir,
+                    scope_name=cls_qualname,
                     index=20 + index,
                 ),
-                callee_filter=lambda callee: not (
-                    isinstance(callee, MethodObject)
-                    and callee.instance_obj is None
-                    and not callee.ir.is_class_method
-                    and not callee.ir.is_static_method
-                ),
+                callee_filter=_allow_set_name_callee,
             )
 
         if not class_obj.base_variables:
             return
+        init_subclass_attr = _ATTR_INIT_SUBCLASS
         init_subclass_var = Variable(
-            name=f"$init_subclass@{stable_token(class_obj.ir)}",
+            name=f"$init_subclass@{cls_token}",
             kind=VariableKind.TEMPORARY,
         )
-        init_subclass_ctx = self.state.get_variable(scope, context, init_subclass_var)
+        init_subclass_ctx = get_variable(scope, context, init_subclass_var)
         selector = SelectorNode()
         binding = ClassBindingNode(class_obj, ("init-subclass", class_obj))
-        self.state._add_points_flow_edge(PointerFlowEdge(selector, binding, PointerFlowKind.NORMAL))
-        self.state._add_points_flow_edge(
+        state._add_points_flow_edge(PointerFlowEdge(selector, binding, PointerFlowKind.NORMAL))
+        state._add_points_flow_edge(
             PointerFlowEdge(binding, NormalNode(init_subclass_ctx), PointerFlowKind.NORMAL)
         )
-        self.state.register_class_inheritance_lookup(class_obj, attr("__init_subclass__"), selector)
-        self.state.refresh_class_inheritance(class_obj, attr("__init_subclass__"), selector)
+        state.register_class_inheritance_lookup(class_obj, init_subclass_attr, selector)
+        state.refresh_class_inheritance(class_obj, init_subclass_attr, selector)
         effective_sources = tuple(
-            self.state.get_variable(scope, context, base_var)
+            get_variable(scope, context, base_var)
             for base_var in class_obj.effective_base_variables
         )
         if effective_sources:
-            self.state.dependencies.subscribe(
+            state.dependencies.subscribe(
                 ("init-subclass-bases", class_obj),
                 effective_sources,
-                lambda: self.state.refresh_class_inheritance(
-                    class_obj, attr("__init_subclass__"), selector
+                lambda _st=state, _co=class_obj, _at=_ATTR_INIT_SUBCLASS, _sel=selector: (
+                    _st.refresh_class_inheritance(_co, _at, _sel)
                 ),
             )
-        self.solver.special_methods.schedule(
+        schedule(
             scope,
             context,
             init_subclass_ctx,
             ("init-subclass", class_obj),
-            lambda callee: (
-                ()
-                if (isinstance(callee, MethodObject) and callee.ir.is_class_method)
-                else (owner_var,)
+            lambda callee, _ov=owner_var: (
+                () if (type(callee) is MethodObject and callee.ir.is_class_method) else (_ov,)
             ),
             class_obj.class_keyword_variables,
             None,
             CallSite(
-                statement=class_obj.ir,
-                scope_name=class_obj.ir.get_qualname(),
+                statement=cls_ir,
+                scope_name=cls_qualname,
                 index=30,
             ),
         )

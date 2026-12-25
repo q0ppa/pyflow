@@ -23,8 +23,9 @@ from ..constraints import (
     SuperResolveConstraint,
 )
 from ..context import Ctx
-from ..object import AllocKind
+from ..object import AllocKind, ClassObject
 from ..points_to_set import PointsToSet
+from ..type_ref import TypeRefKind
 
 if TYPE_CHECKING:
     from ..solver import PointerSolver
@@ -118,11 +119,13 @@ class SummaryDependencies:
         field_ctx_cache = state._field_ctx_cache
 
         def _on_field_accesses(added):
+            entries_get = payload.field_ctx_cache_entries.get
+            record_attr = state.record_object_attr_field
             for pair, fa in added.items():
-                field_ctx_cache[pair] = payload.field_ctx_cache_entries.get(pair) or Ctx(
-                    pair[0].context, None, fa
-                )
-                state.record_object_attr_field(pair[0], pair[1])
+                obj, field = pair
+                entry = entries_get(pair)
+                field_ctx_cache[pair] = entry if entry is not None else Ctx(obj.context, None, fa)
+                record_attr(obj, field)
 
         def _on_dynamic_attr_written(added):
             for obj in added:
@@ -167,6 +170,16 @@ class SummaryDependencies:
                 else:
                     self.solver.class_hierarchy.add_class(cls_obj, list(bases))
 
+        def _on_effective_base_sequences(added):
+            eff_subs = state._effective_subclasses
+            invalidate = state._invalidate_builtin_base_name_cache
+            for (owner, _position), sequences in added.items():
+                for sequence in sequences:
+                    for ref in sequence:
+                        if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
+                            eff_subs[ref.target].add(owner)
+                invalidate(owner)
+
         applied_facts = state.facts.hydrate(
             payload.fact_delta,
             mark_hydrated=is_summary_solver,
@@ -179,7 +192,7 @@ class SummaryDependencies:
                 "deleted_class_attrs": _on_deleted_class_attrs,
                 "sequence_copy_sources": _on_sequence_copy_sources,
                 "class_variants": _on_class_variants,
-                "effective_base_sequences": lambda _added: state._builtin_base_name_cache.clear(),
+                "effective_base_sequences": _on_effective_base_sequences,
                 "class_hierarchy_bases": _on_class_hierarchy_bases,
                 "constraint_definitions": self.restore_definitions,
             },
@@ -216,12 +229,17 @@ class SummaryDependencies:
 
     def restore_bindings(self, facts):
         solver = self.solver
-        for obj, reads in facts.get("class_reassignment_accesses", {}).items():
-            solver.attributes.resolver.connect_reassigned_class_accesses(solver, obj, reads)
+        reassigned = facts.get("class_reassignment_accesses")
+        if reassigned:
+            connect = solver.attributes.resolver.connect_reassigned_class_accesses
+            for obj, reads in reassigned.items():
+                connect(solver, obj, reads)
         if not solver._is_summary_solver:
             for table, restore in self._rules:
-                for args in facts.get(table.name, ()):
-                    restore(*args)
+                items = facts.get(table.name)
+                if items:
+                    for args in items:
+                        restore(*args)
 
     def restore_class_accesses(self, facts, payload):
         """Refresh only bindings that gained candidates outside their SCC."""
