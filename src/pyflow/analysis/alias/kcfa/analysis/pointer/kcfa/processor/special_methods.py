@@ -28,6 +28,7 @@ class SpecialMethods:
     def __init__(self, solver: "PointerSolver"):
         self.solver = solver
         self.state = solver.state
+        self._watched_keys: set = set()
 
     def _read_field(self, scope, context, owner, field, target):
         solver = self.solver
@@ -139,6 +140,9 @@ class SpecialMethods:
             forward_result,
             truth_fallback,
         )
+        if key in self._watched_keys:
+            return
+        self._watched_keys.add(key)
         invocation = None
 
         def dispatch(obj):
@@ -151,13 +155,22 @@ class SpecialMethods:
                     and self._defines_bool(variant.metaclass.target)
                     for variant in variants
                 ):
-                    return
+                    assigned = state.raw_field(
+                        obj.container_scope, obj.context, obj, attr("__class__")
+                    )
+                    if not state.get_points_to(assigned):
+                        state.dependencies.subscribe_once_nonempty(
+                            ("truth-reassigned", key, obj), (assigned,), lambda: dispatch(obj)
+                        )
+                        return
             if (
                 truth_fallback
                 and isinstance(obj, InstanceObject)
                 and self._defines_bool(obj.class_obj)
             ):
-                assigned = state.raw_field(scope, context, obj, attr("__class__"))
+                assigned = state.raw_field(
+                    obj.class_obj.container_scope, obj.context, obj, attr("__class__")
+                )
                 if not state.get_points_to(assigned):
                     state.dependencies.subscribe_once_nonempty(
                         ("truth-reassigned", key, obj), (assigned,), lambda: dispatch(obj)

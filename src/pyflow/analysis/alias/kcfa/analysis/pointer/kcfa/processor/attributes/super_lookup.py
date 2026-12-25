@@ -15,6 +15,7 @@ from ...object import (
     AllocSite,
     BuiltinMethodObject,
     ClassObject,
+    ConstantObject,
     InstanceObject,
     MethodObject,
     ObjectFactory,
@@ -131,83 +132,173 @@ class _SuperLookupMixin:
                     )
 
             self._defer_on_getters(state, getters, key, apply_super_getters)
-            applied_descs: Set[AbstractObject] = set()
 
-            def apply_super_descriptors() -> None:
-                for desc_obj in state.get_points_to(ordinary):
-                    if not isinstance(desc_obj, InstanceObject) or desc_obj in applied_descs:
-                        continue
-                    if not self._is_class_descriptor_candidate(solver, desc_obj):
-                        continue
-                    applied_descs.add(desc_obj)
-                    desc_tok = stable_token(key, desc_obj)
-                    desc_call_site = CallSite(
-                        desc_obj.class_obj.ir,
-                        scope_name=scope.stmt.get_qualname(),
-                        index=zlib.crc32(repr(field).encode("utf-8")),
-                    )
-                    desc_var = self._make_temp_var("super_desc", desc_call_site, desc_tok)
-                    desc_ctx = state.get_variable(scope, target_ctx.context, desc_var)
-                    solver.handle_new_points_to(
-                        desc_ctx,
-                        scope,
-                        PointsToSet.singleton(desc_obj, arena=state.arena),
-                    )
-                    desc_get_var = self._make_temp_var("super_desc_get", desc_call_site, desc_tok)
-                    solver.add_constraint(
-                        scope,
-                        target_ctx.context,
-                        LoadConstraint(
-                            base=desc_var,
-                            field=self._DUNDER_GET,
-                            target=desc_get_var,
-                        ),
-                    )
-                    inst_var = self._make_object_var(
-                        solver,
-                        scope,
-                        super_obj.instance_obj,
-                        "super_desc_inst",
-                        desc_call_site,
-                        desc_tok,
-                    )
-                    owner_cls = (
-                        super_obj.receiver_type.target
-                        if super_obj.receiver_type is not None
-                        and super_obj.receiver_type.kind is TypeRefKind.USER
-                        and isinstance(super_obj.receiver_type.target, ClassObject)
-                        else super_obj.instance_obj.class_obj
-                    )
-                    cls_var = self._make_object_var(
-                        solver,
-                        scope,
-                        owner_cls,
-                        "super_desc_owner",
-                        desc_call_site,
-                        desc_tok,
-                    )
-                    solver.special_methods.schedule(
-                        scope,
-                        target_ctx.context,
-                        state.get_variable(scope, target_ctx.context, desc_get_var),
-                        ("super-descriptor-read", key, desc_obj),
-                        lambda _callee, iv=inst_var, cv=cls_var: (iv, cv),
-                        (),
-                        target_ctx.content,
-                        desc_call_site,
-                    )
+            def wire_super_descriptor(desc_obj: "AbstractObject") -> None:
+                desc_tok = stable_token(key, desc_obj)
+                desc_call_site = CallSite(
+                    desc_obj.class_obj.ir,
+                    scope_name=scope.stmt.get_qualname(),
+                    index=zlib.crc32(repr(field).encode("utf-8")),
+                )
+                desc_var = self._make_temp_var("super_desc", desc_call_site, desc_tok)
+                desc_ctx = state.get_variable(scope, target_ctx.context, desc_var)
+                solver.handle_new_points_to(
+                    desc_ctx,
+                    scope,
+                    PointsToSet.singleton(desc_obj, arena=state.arena),
+                )
+                desc_get_var = self._make_temp_var("super_desc_get", desc_call_site, desc_tok)
+                solver.add_constraint(
+                    scope,
+                    target_ctx.context,
+                    LoadConstraint(
+                        base=desc_var,
+                        field=self._DUNDER_GET,
+                        target=desc_get_var,
+                    ),
+                )
+                inst_var = self._make_object_var(
+                    solver,
+                    scope,
+                    super_obj.instance_obj,
+                    "super_desc_inst",
+                    desc_call_site,
+                    desc_tok,
+                )
+                owner_cls = (
+                    super_obj.receiver_type.target
+                    if super_obj.receiver_type is not None
+                    and super_obj.receiver_type.kind is TypeRefKind.USER
+                    and isinstance(super_obj.receiver_type.target, ClassObject)
+                    else super_obj.instance_obj.class_obj
+                )
+                cls_var = self._make_object_var(
+                    solver,
+                    scope,
+                    owner_cls,
+                    "super_desc_owner",
+                    desc_call_site,
+                    desc_tok,
+                )
+                solver.special_methods.schedule(
+                    scope,
+                    target_ctx.context,
+                    state.get_variable(scope, target_ctx.context, desc_get_var),
+                    ("super-descriptor-read", key, desc_obj),
+                    lambda _callee, iv=inst_var, cv=cls_var: (iv, cv),
+                    (),
+                    target_ctx.content,
+                    desc_call_site,
+                )
 
-            state.dependencies.subscribe(
+            state.on_each_object(
                 ("super-descriptors", key),
-                (ordinary,),
-                apply_super_descriptors,
-                run_initial=True,
+                ordinary,
+                lambda desc_obj: self._watch_descriptor_get(
+                    solver,
+                    desc_obj,
+                    ("super-desc-magic", key, desc_obj),
+                    lambda d=desc_obj: wire_super_descriptor(d),
+                    allow_builtin_property=True,
+                ),
+                obj_types=InstanceObject,
+                immediate=True,
             )
             source_node = ordinary
         elif is_class_bound_super and isinstance(super_obj.instance_obj, ClassObject):
             binding = ClassBindingNode(super_obj.instance_obj, key)
             state._add_points_flow_edge(PointerFlowEdge(selector, binding, PointerFlowKind.NORMAL))
-            source_node = binding
+            plain_class_edge = GuardNode(
+                lambda _edge, pts: PointsToSet.from_objects(
+                    (obj for obj in pts if not self._is_definite_class_descriptor(solver, obj)),
+                    arena=state.arena,
+                )
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(binding, plain_class_edge, PointerFlowKind.NORMAL)
+            )
+
+            def wire_class_super_descriptor(desc_obj: "AbstractObject") -> None:
+                if not isinstance(desc_obj, InstanceObject):
+                    return
+                desc_tok = stable_token(key, desc_obj, "cls")
+                desc_call_site = CallSite(
+                    desc_obj.class_obj.ir,
+                    scope_name=scope.stmt.get_qualname(),
+                    index=zlib.crc32(repr(field).encode("utf-8")),
+                )
+                desc_var = self._make_temp_var("super_cls_desc", desc_call_site, desc_tok)
+                desc_ctx = state.get_variable(scope, target_ctx.context, desc_var)
+                solver.handle_new_points_to(
+                    desc_ctx,
+                    scope,
+                    PointsToSet.singleton(desc_obj, arena=state.arena),
+                )
+                desc_get_var = self._make_temp_var("super_cls_desc_get", desc_call_site, desc_tok)
+                solver.add_constraint(
+                    scope,
+                    target_ctx.context,
+                    LoadConstraint(
+                        base=desc_var,
+                        field=self._DUNDER_GET,
+                        target=desc_get_var,
+                    ),
+                )
+                none_var = self._make_temp_var("super_cls_desc_none", desc_call_site, desc_tok)
+                none_ctx = state.get_variable(scope, target_ctx.context, none_var)
+                none_obj = ConstantObject(
+                    super_obj.instance_obj.context,
+                    AllocSite(
+                        f"<super-class-descriptor-none:{desc_tok}>",
+                        AllocKind.CONSTANT,
+                    ),
+                    None,
+                )
+                solver.handle_new_points_to(
+                    none_ctx,
+                    scope,
+                    PointsToSet.singleton(none_obj, arena=state.arena),
+                )
+                owner_cls = (
+                    super_obj.receiver_type.target
+                    if super_obj.receiver_type is not None
+                    and super_obj.receiver_type.kind is TypeRefKind.USER
+                    and isinstance(super_obj.receiver_type.target, ClassObject)
+                    else super_obj.instance_obj
+                )
+                cls_var = self._make_object_var(
+                    solver,
+                    scope,
+                    owner_cls,
+                    "super_cls_desc_owner",
+                    desc_call_site,
+                    desc_tok,
+                )
+                solver.special_methods.schedule(
+                    scope,
+                    target_ctx.context,
+                    state.get_variable(scope, target_ctx.context, desc_get_var),
+                    ("super-class-descriptor-read", key, desc_obj),
+                    lambda _callee, nv=none_var, cv=cls_var: (nv, cv),
+                    (),
+                    target_ctx.content,
+                    desc_call_site,
+                )
+
+            state.on_each_object(
+                ("super-class-descriptors", key),
+                binding,
+                lambda desc_obj: self._watch_descriptor_get(
+                    solver,
+                    desc_obj,
+                    ("super-class-desc-magic", key, desc_obj),
+                    lambda d=desc_obj: wire_class_super_descriptor(d),
+                    allow_builtin_property=False,
+                ),
+                obj_types=(InstanceObject, SuperObject),
+                immediate=True,
+            )
+            source_node = plain_class_edge
         else:
             source_node = selector
         state._add_points_flow_edge(

@@ -188,6 +188,7 @@ class _InstanceAttributeOpsMixin:
             if isinstance(base_obj, InstanceObject):
                 self.apply_instance_access(solver, scope, base_obj, constraint)
             elif isinstance(base_obj, ClassObject):
+                self._record_class_attr_deleted(solver, base_obj, attr_field)
                 self._apply_class_metaclass_delete(
                     solver=solver,
                     scope=scope,
@@ -240,13 +241,21 @@ class _InstanceAttributeOpsMixin:
     def connect_reassigned_class_accesses(self, solver, obj, accesses):
         """Attach one watcher per receiver, including operations from imported summaries."""
         state = solver.state
-        source = state.raw_field(obj.class_obj.container_scope, obj.context, obj, attr("__class__"))
 
         def bind(cls, pending):
             if cls != obj.class_obj:
                 for scope, operation in pending:
                     self.apply_instance_access(solver, scope, obj, operation, cls)
 
+        if obj in self._reassigned_class_watchers:
+            for cls in state.raw_field_points_to(obj, self._DUNDER_CLASS):
+                if isinstance(cls, ClassObject):
+                    bind(cls, accesses)
+            return
+        self._reassigned_class_watchers.add(obj)
+        source = state.raw_field(
+            obj.class_obj.container_scope, obj.context, obj, self._DUNDER_CLASS
+        )
         for cls in state.get_points_to(source):
             if isinstance(cls, ClassObject):
                 bind(cls, accesses)
@@ -320,9 +329,10 @@ class _InstanceAttributeOpsMixin:
             )
         if attr_name == "__dict__":
             # ``obj.__dict__`` is a live view over the instance's attribute
-            # cells, not an independent dictionary.  Redirecting reads and
-            # writes through this view keeps ``obj.__dict__[k] = v`` and
-            # ``obj.k = v`` consistent.
+            # cells, not an independent dictionary.  Fall through so
+            # ``__getattribute__`` and data descriptors named ``__dict__``
+            # still run (``__dict__`` stays in ``_OBJECT_OWNED_ATTRS``, so
+            # ``__getattr__`` is not triggered).
             view = DictViewObject(
                 context=base_obj.context,
                 alloc_site=AllocSite(f"<dict-view:{stable_token(base_obj)}>", AllocKind.DICT),
@@ -335,7 +345,6 @@ class _InstanceAttributeOpsMixin:
                     PointsToSet.singleton(view, arena=state.arena),
                 )
             )
-            return
         attr_token = None
 
         def get_attr_token() -> str:
@@ -365,7 +374,7 @@ class _InstanceAttributeOpsMixin:
             )
 
         def hook_args(_callee):
-            return (self._make_const_name_var(solver, scope, attr_name, call_site),)
+            return (self._make_attr_name_var(solver, scope, attr_field, attr_name, call_site),)
 
         builtin_base = state.builtin_base_name(class_obj)
         if (builtin_base and attr_name in state._get_builtin_methods_for_type(builtin_base)) or (
@@ -425,9 +434,15 @@ class _InstanceAttributeOpsMixin:
 
         if attr_field == self._DYNAMIC_ATTR_FIELD:
             state.register_dynamic_attr_wildcard_reader(base_obj, target_ctx)
-        elif not type_only and state.instance_field_allowed(class_obj, attr_field):
+        elif (
+            not type_only
+            and attr_name != "__dict__"
+            and state.instance_field_allowed(class_obj, attr_field)
+        ):
             # ``setattr(obj, <non-constant name>, value)`` writes the dynamic
-            # cell; any named read may observe it.
+            # cell; any named read may observe it.  Skip ``__dict__`` so
+            # arbitrary dynamic attribute values do not pollute the live
+            # namespace view with non-dict objects.
             state.register_dynamic_attr_reader(scope, context, base_obj, target_ctx)
 
         def install_class_and_descriptor_flow(class_binding: ClassBindingNode) -> None:
@@ -499,20 +514,26 @@ class _InstanceAttributeOpsMixin:
         ):
 
             def install_getattr_if_missing() -> None:
-                if attr_field != self._DYNAMIC_ATTR_FIELD and self._class_mro_declares(
-                    solver, class_obj, attr_name
-                ):
-                    return
-                solver.special_methods.optional(
-                    scope,
-                    context,
-                    owner=base_obj,
-                    field=self._DUNDER_GETATTR,
-                    key_=("attribute-hook", lookup_key, "__getattr__"),
-                    args_factory=hook_args,
-                    kwargs=(),
-                    target=target_var,
-                    call_site=call_site,
+                def fire_getattr() -> None:
+                    solver.special_methods.optional(
+                        scope,
+                        context,
+                        owner=base_obj,
+                        field=self._DUNDER_GETATTR,
+                        key_=("attribute-hook", lookup_key, "__getattr__"),
+                        args_factory=hook_args,
+                        kwargs=(),
+                        target=target_var,
+                        call_site=call_site,
+                    )
+
+                self._watch_class_attr_missing_or_deleted(
+                    solver,
+                    class_obj,
+                    attr_field,
+                    attr_name,
+                    fire_getattr,
+                    ("inst-getattr", lookup_key),
                 )
 
             self._defer_instance_hook(
@@ -716,7 +737,7 @@ class _InstanceAttributeOpsMixin:
                         target=setattr_var,
                     ),
                 )
-                name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
+                name_var = self._make_attr_name_var(solver, scope, attr_field, attr_name, call_site)
                 solver.add_constraint(
                     scope,
                     context,
@@ -832,7 +853,7 @@ class _InstanceAttributeOpsMixin:
                     target=delattr_var,
                 ),
             )
-            name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
+            name_var = self._make_attr_name_var(solver, scope, attr_field, attr_name, call_site)
             solver.add_constraint(
                 scope,
                 context,

@@ -99,6 +99,7 @@ class AttributeResolver(
         }
     )
     _WRITE_INTERCEPT_SKIP = {"__setattr__"}
+    _DUNDER_CLASS = attr("__class__")
     _DUNDER_GETATTRIBUTE = attr("__getattribute__")
     _DUNDER_GETATTR = attr("__getattr__")
     _DUNDER_SETATTR = attr("__setattr__")
@@ -113,6 +114,32 @@ class AttributeResolver(
     _BUILTIN_METAMETHODS = {"__call__", "__new__", "__init__", "__init_subclass__"}
 
     _METADATA_NAMES = {"__name__", "__qualname__", "__module__", "__doc__"}
+    _SKIP_CLASS_BUILTIN_METHOD_ATTRS = frozenset(
+        {
+            "__new__",
+            "__init__",
+            "__call__",
+            "__getitem__",
+            "__class_getitem__",
+            "__or__",
+            "__ror__",
+            "__subclasses__",
+            "__bases__",
+            "__mro__",
+            "__dict__",
+            "__class__",
+        }
+    ) | frozenset(_METADATA_NAMES)
+    _SKIP_METACLASS_LOOKUP_ATTRS = frozenset(
+        {
+            "__init__",
+            "__new__",
+            "__call__",
+            "__getattribute__",
+            "__setattr__",
+            "__delattr__",
+        }
+    )
 
     def __init__(self) -> None:
         self.facts = FactStore()
@@ -187,6 +214,11 @@ class AttributeResolver(
                 export_in_summary=False,
                 hydrate_in_summary=False,
             )
+        )
+        self._reassigned_class_watchers: Set[Any] = self.facts.get_or_create_set(
+            "resolver.reassigned_class_watchers",
+            export_in_summary=False,
+            hydrate_in_summary=False,
         )
 
     def handle_dunder_read(
@@ -611,195 +643,221 @@ class AttributeResolver(
             if (
                 field.kind is FieldKind.ATTRIBUTE
                 and field.name
-                and field.name
-                not in {
-                    "__init__",
-                    "__new__",
-                    "__call__",
-                    "__getattribute__",
-                    "__setattr__",
-                    "__delattr__",
-                }
+                and field.name not in self._SKIP_METACLASS_LOOKUP_ATTRS
             ):
                 self._install_metaclass_lookup(solver, scope, base_obj, field, target_ctx)
             if field.kind is FieldKind.ATTRIBUTE and field.name:
-                if field.name not in self._READ_INTERCEPT_SKIP and not self._class_mro_declares(
-                    solver, base_obj, field.name
-                ):
+                if field.name not in self._READ_INTERCEPT_SKIP:
                     self._install_metaclass_getattr_hook(
                         solver, scope, base_obj, field.name, target_ctx
                     )
                 # Metaclass ``__getattribute__`` may intercept arbitrary class
-                # attributes; report the gap rather than returning a complete
-                # set without it.
-                if self._metaclass_declares(solver, base_obj, "__getattribute__"):
-                    solver.mark_semantic_incomplete(
-                        variables=(target_ctx,),
-                        scopes=(scope,),
-                        kind="metaclass_getattr_unmodeled",
-                        message=("metaclass __getattribute__ is not modeled"),
+                # attributes (including inherited, conditional, or dynamically
+                # assigned hooks); watch reactively and report the gap.
+                ga_key = ("meta-getattribute-check", scope, base_obj, target_ctx)
+                if ga_key not in self._installed_field_lookups:
+                    self._installed_field_lookups.add(ga_key)
+                    watched_ga_metas: Set[ClassObject] = set()
+
+                    def mark_meta_getattribute() -> None:
+                        solver.mark_semantic_incomplete(
+                            variables=(target_ctx,),
+                            scopes=(scope,),
+                            kind="metaclass_getattr_unmodeled",
+                            message="metaclass __getattribute__ is not modeled",
+                        )
+
+                    def check_meta_getattribute() -> None:
+                        if self._metaclass_may_declare(solver, base_obj, "__getattribute__"):
+                            mark_meta_getattribute()
+                            return
+                        for meta_obj in self._metaclass_candidates(solver, base_obj):
+                            if meta_obj in watched_ga_metas:
+                                continue
+                            watched_ga_metas.add(meta_obj)
+                            ga_binding = self._class_lookup_source(
+                                solver, meta_obj, self._DUNDER_GETATTRIBUTE
+                            )
+                            state.dependencies.subscribe_once_nonempty(
+                                (
+                                    "meta-getattribute-binding",
+                                    scope,
+                                    base_obj,
+                                    meta_obj,
+                                    target_ctx,
+                                ),
+                                (ga_binding,),
+                                mark_meta_getattribute,
+                                already_nonempty=not state.get_points_to(ga_binding).is_empty(),
+                            )
+
+                    check_meta_getattribute()
+                    ga_sources = [("class-variants", base_obj)]
+                    cls_scope = base_obj.container_scope
+                    for meta_var in base_obj.metaclass_variables:
+                        ga_sources.append(
+                            state.get_variable(cls_scope, cls_scope.context, meta_var)
+                        )
+                    state.dependencies.subscribe(
+                        ("meta-getattribute-variants", scope, base_obj, target_ctx),
+                        tuple(ga_sources),
+                        check_meta_getattribute,
+                        run_initial=False,
                     )
             if field.kind is FieldKind.ATTRIBUTE and field.name == "__new__":
-                from ...builtin_types import BUILTIN_EXCEPTION_NAMES
+                new_key = ("class-builtin-new", scope, context, base_obj, target_ctx)
+                if new_key not in self._installed_field_lookups:
+                    self._installed_field_lookups.add(new_key)
+                    from ...builtin_types import BUILTIN_EXCEPTION_NAMES
 
-                def sync_builtin_new() -> None:
-                    for variant in state.classes.variants(base_obj):
-                        has_user_new = any(
-                            ref.kind is TypeRefKind.USER
-                            and isinstance(ref.target, ClassObject)
-                            and self._class_declares(ref.target, "__new__")
-                            for ref in variant.mro
-                        )
-                        if has_user_new:
-                            continue
-                        builtin_base = next(
-                            (
-                                ref.name
+                    def sync_builtin_new() -> None:
+                        for variant in state.classes.variants(base_obj):
+                            has_user_new = any(
+                                ref.kind is TypeRefKind.USER
+                                and isinstance(ref.target, ClassObject)
+                                and self._class_declares(ref.target, "__new__")
                                 for ref in variant.mro
-                                if ref.kind is TypeRefKind.BUILTIN
-                                and ref.name
-                                in (
-                                    {"object"}
-                                    | state.BUILTIN_METHOD_BASES
-                                    | {"int", "float", "bool"}
-                                    | BUILTIN_EXCEPTION_NAMES
-                                )
-                            ),
-                            "object",
-                        )
-                        solver.handle_new_points_to(
-                            target_ctx,
-                            scope,
-                            PointsToSet.singleton(
-                                BuiltinMethodObject(
-                                    context=base_obj.context,
-                                    alloc_site=AllocSite(
-                                        stmt=f"<builtin_method:__new__:{builtin_base}>",
-                                        kind=AllocKind.BUILTIN,
-                                    ),
-                                    method_name="__new__",
-                                    receiver=ObjectFactory.create_builtin_function(
-                                        builtin_base, base_obj.context
-                                    ),
+                            )
+                            if has_user_new:
+                                continue
+                            builtin_base = next(
+                                (
+                                    ref.name
+                                    for ref in variant.mro
+                                    if ref.kind is TypeRefKind.BUILTIN
+                                    and ref.name
+                                    in (
+                                        {"object"}
+                                        | state.BUILTIN_METHOD_BASES
+                                        | {"int", "float", "bool"}
+                                        | BUILTIN_EXCEPTION_NAMES
+                                    )
                                 ),
-                                arena=state.arena,
-                            ),
-                        )
+                                "object",
+                            )
+                            solver.handle_new_points_to(
+                                target_ctx,
+                                scope,
+                                PointsToSet.singleton(
+                                    BuiltinMethodObject(
+                                        context=base_obj.context,
+                                        alloc_site=AllocSite(
+                                            stmt=f"<builtin_method:__new__:{builtin_base}>",
+                                            kind=AllocKind.BUILTIN,
+                                        ),
+                                        method_name="__new__",
+                                        receiver=ObjectFactory.create_builtin_function(
+                                            builtin_base, base_obj.context
+                                        ),
+                                    ),
+                                    arena=state.arena,
+                                ),
+                            )
 
-                state.dependencies.subscribe(
-                    ("class-builtin-new", scope, context, base_obj, target_ctx),
-                    (("class-variants", base_obj),),
-                    sync_builtin_new,
-                    run_initial=True,
-                )
+                    state.dependencies.subscribe(
+                        new_key,
+                        (("class-variants", base_obj),),
+                        sync_builtin_new,
+                        run_initial=True,
+                    )
             if (
                 field.kind is FieldKind.ATTRIBUTE
                 and field.name == "__call__"
                 and not getattr(target_ctx.content, "name", "").startswith("$metaclass_call@")
             ):
+                call_key = ("class-builtin-call", scope, context, base_obj, target_ctx)
+                if call_key not in self._installed_field_lookups:
+                    self._installed_field_lookups.add(call_key)
 
-                def sync_builtin_call() -> None:
-                    for variant in state.classes.variants(base_obj):
-                        has_user_call = any(
-                            ref.kind is TypeRefKind.USER
-                            and isinstance(ref.target, ClassObject)
-                            and self._class_declares(ref.target, "__call__")
-                            for ref in variant.mro
-                        )
-                        is_metaclass = any(
-                            ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
-                            for ref in variant.mro
-                        )
-                        if has_user_call or is_metaclass:
-                            continue
-                        solver.handle_new_points_to(
-                            target_ctx,
-                            scope,
-                            PointsToSet.singleton(base_obj, arena=state.arena),
-                        )
+                    def sync_builtin_call() -> None:
+                        for variant in state.classes.variants(base_obj):
+                            has_user_call = any(
+                                ref.kind is TypeRefKind.USER
+                                and isinstance(ref.target, ClassObject)
+                                and self._class_declares(ref.target, "__call__")
+                                for ref in variant.mro
+                            )
+                            is_metaclass = any(
+                                ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
+                                for ref in variant.mro
+                            )
+                            if has_user_call or is_metaclass:
+                                continue
+                            solver.handle_new_points_to(
+                                target_ctx,
+                                scope,
+                                PointsToSet.singleton(base_obj, arena=state.arena),
+                            )
 
-                state.dependencies.subscribe(
-                    ("class-builtin-call", scope, context, base_obj, target_ctx),
-                    (("class-variants", base_obj),),
-                    sync_builtin_call,
-                    run_initial=True,
-                )
+                    state.dependencies.subscribe(
+                        call_key,
+                        (("class-variants", base_obj),),
+                        sync_builtin_call,
+                        run_initial=True,
+                    )
             if (
                 field.kind is FieldKind.ATTRIBUTE
                 and field.name
-                and field.name
-                not in (
-                    {
-                        "__new__",
-                        "__init__",
-                        "__call__",
-                        "__getitem__",
-                        "__class_getitem__",
-                        "__or__",
-                        "__ror__",
-                        "__subclasses__",
-                        "__bases__",
-                        "__mro__",
-                        "__dict__",
-                        "__class__",
-                    }
-                    | self._METADATA_NAMES
-                )
+                and field.name not in self._SKIP_CLASS_BUILTIN_METHOD_ATTRS
             ):
+                bm_key = ("class-builtin-method", scope, context, base_obj, field.name, target_ctx)
+                if bm_key not in self._installed_field_lookups:
+                    self._installed_field_lookups.add(bm_key)
 
-                def sync_inherited_builtin_method() -> None:
-                    for variant in state.classes.variants(base_obj):
-                        has_user_attr = any(
-                            ref.kind is TypeRefKind.USER
-                            and isinstance(ref.target, ClassObject)
-                            and self._class_declares(ref.target, field.name)
-                            for ref in variant.mro
-                        )
-                        if has_user_attr:
-                            continue
-                        for ref in variant.mro:
-                            if ref.kind is TypeRefKind.BUILTIN and (
-                                (
-                                    ref.name in state.BUILTIN_METHOD_BASES
-                                    and field.name in state._get_builtin_methods_for_type(ref.name)
-                                )
-                                or (
-                                    ref.name == "object"
-                                    and field.name
-                                    in {"__getattribute__", "__setattr__", "__delattr__"}
-                                )
-                            ):
-                                recv_obj = (
-                                    base_obj
-                                    if field.name in {"fromkeys", "from_bytes"}
-                                    else ObjectFactory.create_builtin_function(
-                                        ref.name, base_obj.context
+                    def sync_inherited_builtin_method() -> None:
+                        for variant in state.classes.variants(base_obj):
+                            has_user_attr = any(
+                                ref.kind is TypeRefKind.USER
+                                and isinstance(ref.target, ClassObject)
+                                and self._class_declares(ref.target, field.name)
+                                for ref in variant.mro
+                            )
+                            if has_user_attr:
+                                continue
+                            for ref in variant.mro:
+                                if ref.kind is TypeRefKind.BUILTIN and (
+                                    (
+                                        ref.name in state.BUILTIN_METHOD_BASES
+                                        and field.name
+                                        in state._get_builtin_methods_for_type(ref.name)
                                     )
-                                )
-                                solver.handle_new_points_to(
-                                    target_ctx,
-                                    scope,
-                                    PointsToSet.singleton(
-                                        BuiltinMethodObject(
-                                            context=base_obj.context,
-                                            alloc_site=AllocSite(
-                                                stmt=f"<builtin_method:{ref.name}.{field.name}:{stable_token(base_obj)}>",
-                                                kind=AllocKind.BUILTIN,
+                                    or (
+                                        ref.name == "object"
+                                        and field.name
+                                        in {"__getattribute__", "__setattr__", "__delattr__"}
+                                    )
+                                ):
+                                    recv_obj = (
+                                        base_obj
+                                        if field.name in {"fromkeys", "from_bytes"}
+                                        else ObjectFactory.create_builtin_function(
+                                            ref.name, base_obj.context
+                                        )
+                                    )
+                                    solver.handle_new_points_to(
+                                        target_ctx,
+                                        scope,
+                                        PointsToSet.singleton(
+                                            BuiltinMethodObject(
+                                                context=base_obj.context,
+                                                alloc_site=AllocSite(
+                                                    stmt=f"<builtin_method:{ref.name}.{field.name}:{stable_token(base_obj)}>",
+                                                    kind=AllocKind.BUILTIN,
+                                                ),
+                                                method_name=field.name,
+                                                receiver=recv_obj,
                                             ),
-                                            method_name=field.name,
-                                            receiver=recv_obj,
+                                            arena=state.arena,
                                         ),
-                                        arena=state.arena,
-                                    ),
-                                )
-                                break
+                                    )
+                                    break
 
-                state.dependencies.subscribe(
-                    ("class-builtin-method", scope, context, base_obj, field.name, target_ctx),
-                    (("class-variants", base_obj),),
-                    sync_inherited_builtin_method,
-                    run_initial=True,
-                )
+                    state.dependencies.subscribe(
+                        bm_key,
+                        (("class-variants", base_obj),),
+                        sync_inherited_builtin_method,
+                        run_initial=True,
+                    )
             self._class_operator_fallback(solver, scope, base_obj, field, target_ctx)
             return True
         if isinstance(base_obj, SuperObject):
@@ -1173,20 +1231,125 @@ class AttributeResolver(
         self, solver: "PointerSolver", class_obj: ClassObject, name: str
     ) -> bool:
         state = solver.state
-        scope = class_obj.container_scope
-        for meta_var in class_obj.metaclass_variables:
-            meta_ctx = state.get_variable(scope, scope.context, meta_var)
-            for meta_obj in state.get_points_to(meta_ctx):
-                if not isinstance(meta_obj, ClassObject):
-                    continue
-                for type_ref in state.types.mro(state.types.ref(meta_obj)):
-                    if (
-                        type_ref.kind is TypeRefKind.USER
-                        and isinstance(type_ref.target, ClassObject)
-                        and self._class_declares(type_ref.target, name)
-                    ):
-                        return True
+        for meta_obj in self._metaclass_candidates(solver, class_obj):
+            for type_ref in state.types.mro(state.types.ref(meta_obj)):
+                if (
+                    type_ref.kind is TypeRefKind.USER
+                    and isinstance(type_ref.target, ClassObject)
+                    and self._class_declares(type_ref.target, name)
+                ):
+                    return True
         return False
+
+    def _metaclass_may_declare(
+        self, solver: "PointerSolver", class_obj: ClassObject, name: str
+    ) -> bool:
+        if self._metaclass_declares(solver, class_obj, name):
+            return True
+        state = solver.state
+        hook_field = attr(name)
+        for meta_obj in self._metaclass_candidates(solver, class_obj):
+            binding = self._class_lookup_source(solver, meta_obj, hook_field)
+            if not state.get_points_to(binding).is_empty():
+                return True
+        return False
+
+    def _record_class_attr_deleted(
+        self, solver: "PointerSolver", class_obj: ClassObject, attr_field: Field
+    ) -> None:
+        deleted = solver.state.facts.get_or_create_set("deleted_class_attrs")
+        entry = (class_obj, attr_field)
+        if entry not in deleted:
+            deleted.add(entry)
+            solver.state.dependencies.notify_growth(("class-attr-deleted", class_obj, attr_field))
+
+    def _watch_class_attr_missing_or_deleted(
+        self,
+        solver: "PointerSolver",
+        class_obj: ClassObject,
+        attr_field: Field,
+        attr_name: str,
+        callback,
+        tag,
+    ) -> None:
+        """Run ``callback`` if ``attr_name`` is not definitely declared or may be deleted."""
+        state = solver.state
+        fired = False
+
+        def trigger() -> None:
+            nonlocal fired
+            if fired:
+                return
+            fired = True
+            callback()
+
+        def check() -> None:
+            if fired:
+                return
+            if attr_field == self._DYNAMIC_ATTR_FIELD:
+                trigger()
+                return
+            declaring = [
+                type_ref.target
+                for type_ref in state.types.mro(state.types.ref(class_obj))
+                if type_ref.kind is TypeRefKind.USER
+                and isinstance(type_ref.target, ClassObject)
+                and self._class_declares(type_ref.target, attr_name)
+            ]
+            if not declaring:
+                trigger()
+                return
+            deleted = state.facts.get_or_create_set("deleted_class_attrs")
+            sources = []
+            for cls_obj in declaring:
+                for fld in (attr_field, self._DYNAMIC_ATTR_FIELD):
+                    if (cls_obj, fld) in deleted:
+                        trigger()
+                        return
+                    sources.append(("class-attr-deleted", cls_obj, fld))
+            state.dependencies.subscribe_once_nonempty(
+                ("class-attr-deleted-watch", tag),
+                tuple(sources),
+                trigger,
+            )
+
+        check()
+        if not fired:
+            state.dependencies.subscribe(
+                ("class-attr-missing-variants", tag),
+                (("class-variants", class_obj),),
+                check,
+                run_initial=False,
+            )
+
+    def _make_attr_name_var(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        attr_field: Field,
+        attr_name: str,
+        call_site,
+    ) -> Variable:
+        if (
+            attr_field != self._DYNAMIC_ATTR_FIELD
+            and attr_field.kind is FieldKind.ATTRIBUTE
+            and attr_name != DYNAMIC_ATTR_NAME
+        ):
+            return self._make_const_name_var(solver, scope, attr_name, call_site)
+        var_name = f"$dyn_attr_name_{call_site.short_id()}"
+        var = Variable(name=var_name, kind=VariableKind.TEMPORARY)
+        alloc_site = self._const_alloc_sites.get(var_name)
+        if alloc_site is None:
+            alloc_site = AllocSite.synthetic(
+                AllocKind.STRING, ("dyn-attr-name", var_name), site=call_site.statement
+            )
+            self._const_alloc_sites[var_name] = alloc_site
+        solver.add_constraint(
+            scope,
+            scope.context,
+            AllocConstraint(target=var, alloc_site=alloc_site),
+        )
+        return var
 
     @staticmethod
     def _is_dataclass_class(class_obj: ClassObject) -> bool:

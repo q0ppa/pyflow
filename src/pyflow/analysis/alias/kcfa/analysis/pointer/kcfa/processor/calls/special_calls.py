@@ -11,7 +11,7 @@ from pyflow.ir.canonical import IRScopeGraph
 from .frame_channels import AWAIT_RESULT_FIELD, is_suspendable_object
 from ...constraints import AwaitConstraint, CallConstraint, LoadConstraint
 from ...context import AbstractContext, Scope
-from ...heap_model import attr, elem, key
+from ...heap_model import attr, dict_keys, elem, elem_only, key
 from ...object import (
     AbstractObject,
     AllocKind,
@@ -21,12 +21,14 @@ from ...object import (
     ClassObject,
     ConstantObject,
     CoroutineObject,
+    DictObject,
     FunctionObject,
     GeneratorObject,
     InstanceObject,
     ListObject,
     MethodObject,
     NativeObject,
+    SetObject,
     TupleObject,
 )
 from ...pointer_flow_graph import GuardNode, PointerFlowEdge, PointerFlowKind
@@ -175,6 +177,7 @@ class _SpecialCallsMixin:
                 for obj in name_pts
             )
             package_candidates = [None]
+            has_relative_req = any(req_name.startswith(".") for req_name in requested)
             if package_ctx is not None:
                 pkgs = sorted(
                     {
@@ -183,14 +186,22 @@ class _SpecialCallsMixin:
                         if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
                     }
                 )
+                has_non_str_pkg = any(
+                    not (isinstance(obj, ConstantObject) and isinstance(obj.value, str))
+                    for obj in package_pts
+                )
+                if has_relative_req and has_non_str_pkg:
+                    saw_unresolved = True
                 if pkgs:
                     package_candidates = pkgs
+                elif has_relative_req and not package_pts.is_empty():
+                    package_candidates = []
 
             for req_name in requested:
                 if req_name.startswith(".") and package_ctx is not None and package_pts.is_empty():
                     continue
                 req_resolved = False
-                for pkg in package_candidates:
+                for pkg in (package_candidates if req_name.startswith(".") else [None]):
                     qualified = self._qualify_dynamic_import(req_name, pkg, scope)
                     if qualified is None:
                         continue
@@ -258,6 +269,7 @@ class _SpecialCallsMixin:
         alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.MODULE)
         target_var = state.get_variable(scope, context, call.target)
         bound_modules: set = set()
+        watched_fl_cells: set = set()
         reported_unresolved = False
 
         def _mark_unresolved() -> None:
@@ -307,58 +319,112 @@ class _SpecialCallsMixin:
                 not (isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value)
                 for obj in name_pts
             )
-            level = 0
+            levels = [0]
             if level_ctx is not None:
-                for obj in state.get_points_to(level_ctx):
-                    if isinstance(obj, ConstantObject) and isinstance(obj.value, int):
-                        level = max(0, obj.value)
-                        break
+                level_pts = state.get_points_to(level_ctx)
+                found_levels = sorted(
+                    {
+                        max(0, obj.value)
+                        for obj in level_pts
+                        if isinstance(obj, ConstantObject) and isinstance(obj.value, int)
+                    }
+                )
+                if any(
+                    not (isinstance(obj, ConstantObject) and isinstance(obj.value, int))
+                    for obj in level_pts
+                ):
+                    saw_unresolved = True
+                if found_levels:
+                    levels = found_levels
+                elif not level_pts.is_empty():
+                    levels = []
 
             has_fromlist = False
+            has_empty_fromlist = fromlist_ctx is None
             if fromlist_ctx is not None:
-                for fl_obj in state.get_points_to(fromlist_ctx):
+                fl_pts = state.get_points_to(fromlist_ctx)
+                if fl_pts.is_empty():
+                    has_empty_fromlist = True
+                for fl_obj in fl_pts:
                     if isinstance(fl_obj, ConstantObject):
                         if fl_obj.value:
                             has_fromlist = True
-                    elif isinstance(fl_obj, (ListObject, TupleObject)):
-                        if not state.raw_field_points_to(fl_obj, elem()).is_empty():
+                        else:
+                            has_empty_fromlist = True
+                    elif isinstance(fl_obj, (ListObject, TupleObject, SetObject, DictObject)):
+                        probe_fields = (
+                            (dict_keys(), elem(), elem_only())
+                            if isinstance(fl_obj, DictObject)
+                            else (elem(), elem_only(), key(0))
+                        )
+                        non_empty = False
+                        for pf in probe_fields:
+                            if not state.raw_field_points_to(fl_obj, pf).is_empty():
+                                non_empty = True
+                                break
+                        if non_empty:
                             has_fromlist = True
-                        elif state.has_field(scope, context, fl_obj, key(0)) is not None:
-                            has_fromlist = True
+                        else:
+                            has_empty_fromlist = True
+                        for pf in probe_fields:
+                            cell = state.raw_field(scope, context, fl_obj, pf)
+                            if cell not in watched_fl_cells:
+                                watched_fl_cells.add(cell)
+                                state.dependencies.subscribe(
+                                    ("builtin-import-fromlist-cell", scope, context, call, cell),
+                                    (cell,),
+                                    resolve_builtin_import,
+                                    run_initial=False,
+                                )
+                    else:
+                        has_fromlist = True
+                        has_empty_fromlist = True
+                        saw_unresolved = True
+
+            want_modes = []
+            if has_fromlist:
+                want_modes.append(True)
+            if has_empty_fromlist or not want_modes:
+                want_modes.append(False)
 
             for req_name in requested:
-                rel_name = ("." * level + req_name) if level > 0 else req_name
-                qualified = self._qualify_dynamic_import(rel_name, None, scope)
-                if qualified is None:
-                    saw_unresolved = True
-                    continue
-                target_name = qualified if has_fromlist else qualified.split(".", 1)[0]
-                solver._subscribe_sys_modules(scope, context, target_var, target_name)
-                leaf_ir = solver.resolve_module_by_name(qualified)
-                if leaf_ir is None and target_name == qualified:
-                    saw_unresolved = True
-                    continue
-                if leaf_ir is not None:
-                    leaf_mod = solver.materialize_module(scope, context, leaf_ir, alloc_site)
-                    if has_fromlist:
-                        if leaf_mod not in bound_modules:
-                            bound_modules.add(leaf_mod)
+                for level in levels:
+                    rel_name = ("." * level + req_name) if level > 0 else req_name
+                    qualified = self._qualify_dynamic_import(rel_name, None, scope)
+                    if qualified is None:
+                        saw_unresolved = True
+                        continue
+                    leaf_ir = solver.resolve_module_by_name(qualified)
+                    if leaf_ir is None:
+                        saw_unresolved = True
+                        continue
+                    for mode_fromlist in want_modes:
+                        target_name = qualified if mode_fromlist else qualified.split(".", 1)[0]
+                        solver._subscribe_sys_modules(scope, context, target_var, target_name)
+                        if mode_fromlist:
+                            leaf_mod = solver.materialize_module(
+                                scope, context, leaf_ir, alloc_site
+                            )
+                            if leaf_mod not in bound_modules:
+                                bound_modules.add(leaf_mod)
+                                solver.handle_new_points_to(
+                                    target_var,
+                                    scope,
+                                    PointsToSet.singleton(leaf_mod, arena=state.arena),
+                                )
+                            continue
+                        top_ir = solver.resolve_module_by_name(target_name)
+                        if top_ir is None:
+                            saw_unresolved = True
+                            continue
+                        top_mod = solver.materialize_module(scope, context, top_ir, alloc_site)
+                        if top_mod not in bound_modules:
+                            bound_modules.add(top_mod)
                             solver.handle_new_points_to(
                                 target_var,
                                 scope,
-                                PointsToSet.singleton(leaf_mod, arena=state.arena),
+                                PointsToSet.singleton(top_mod, arena=state.arena),
                             )
-                        continue
-                top_ir = solver.resolve_module_by_name(target_name)
-                if top_ir is None:
-                    saw_unresolved = True
-                    continue
-                top_mod = solver.materialize_module(scope, context, top_ir, alloc_site)
-                if top_mod not in bound_modules:
-                    bound_modules.add(top_mod)
-                    solver.handle_new_points_to(
-                        target_var, scope, PointsToSet.singleton(top_mod, arena=state.arena)
-                    )
 
             if saw_unresolved:
                 _mark_unresolved()
@@ -635,15 +701,56 @@ class _SpecialCallsMixin:
             state.get_variable(scope, context, call.target) if call.target is not None else None
         )
 
-        def _required_injected_signature(
+        def _resolve_callable_ir(
             dep_obj: "AbstractObject",
-        ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
-            is_bound_method = isinstance(dep_obj, MethodObject)
-            func_ir = None
+        ) -> Tuple[Optional[IRScopeGraph], bool]:
             if isinstance(dep_obj, (FunctionObject, MethodObject)):
                 stmt = getattr(dep_obj.alloc_site, "stmt", None)
                 if isinstance(stmt, IRScopeGraph):
-                    func_ir = stmt
+                    is_bound = isinstance(dep_obj, MethodObject) and not getattr(
+                        stmt, "is_static_method", False
+                    )
+                    return stmt, is_bound
+                return None, False
+            if isinstance(dep_obj, InstanceObject):
+                call_binding = solver.attributes.resolver._class_lookup_source(
+                    solver, dep_obj.class_obj, attr("__call__")
+                )
+                state.dependencies.subscribe(
+                    ("fastapi-depends-hook", scope, context, call, dep_obj.class_obj, "__call__"),
+                    (call_binding,),
+                    forward_non_none_deps,
+                    run_initial=False,
+                )
+                for fn_obj in state.get_points_to(call_binding):
+                    if isinstance(fn_obj, (FunctionObject, MethodObject)):
+                        stmt = getattr(fn_obj.alloc_site, "stmt", None)
+                        if isinstance(stmt, IRScopeGraph):
+                            return stmt, not getattr(stmt, "is_static_method", False)
+                return None, False
+            if isinstance(dep_obj, ClassObject):
+                for hook_name in ("__init__", "__new__"):
+                    hook_binding = solver.attributes.resolver._class_lookup_source(
+                        solver, dep_obj, attr(hook_name)
+                    )
+                    state.dependencies.subscribe(
+                        ("fastapi-depends-hook", scope, context, call, dep_obj, hook_name),
+                        (hook_binding,),
+                        forward_non_none_deps,
+                        run_initial=False,
+                    )
+                    for fn_obj in state.get_points_to(hook_binding):
+                        if isinstance(fn_obj, (FunctionObject, MethodObject)):
+                            stmt = getattr(fn_obj.alloc_site, "stmt", None)
+                            if isinstance(stmt, IRScopeGraph):
+                                return stmt, not getattr(stmt, "is_static_method", False)
+                return None, False
+            return None, False
+
+        def _required_injected_signature(
+            dep_obj: "AbstractObject",
+        ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+            func_ir, is_bound_method = _resolve_callable_ir(dep_obj)
             if func_ir is None or not hasattr(func_ir, "args"):
                 return (), ()
             fn_args = func_ir.args
@@ -1067,14 +1174,21 @@ class _SpecialCallsMixin:
             return name
         base = package
         if base is None:
-            qualname = _module_qualname(scope) or ""
+            module_scope = getattr(scope, "module", None) or scope
+            qualname = _module_qualname(module_scope) or ""
             base = qualname
+            mod_file = getattr(getattr(module_scope, "stmt", None), "filename", None)
+            is_package_init = isinstance(mod_file, str) and Path(mod_file).name == "__init__.py"
             if base.endswith(".__init__"):
                 base = base[: -len(".__init__")]
-            elif "." in base:
+            elif not is_package_init and "." in base:
                 base = base.rsplit(".", 1)[0]
+            elif not is_package_init:
+                base = ""
         dots = len(name) - len(name.lstrip("."))
         remainder = name.lstrip(".")
+        if dots >= 1 and not base:
+            return None
         parts = base.split(".") if base else []
         if dots - 1 > len(parts):
             return None

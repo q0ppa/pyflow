@@ -27,7 +27,7 @@ from ...constraints import (
     StoreConstraint,
 )
 from ...context import AbstractContext, Ctx, Scope
-from ...heap_model import attr, dict_keys, elem, key, value
+from ...heap_model import attr, dict_keys, elem, elem_only, key, value
 from ...object import (
     AbstractObject,
     AllocKind,
@@ -182,7 +182,7 @@ class _ClassCallsMixin:
             receiver_ctx, scope, PointsToSet.singleton(class_obj, arena=solver.state.arena)
         )
 
-        edge_key = (class_obj, call, meta_obj)
+        edge_key = (scope, class_obj, call, meta_obj)
         if edge_key not in self._installed_metaclass_call_edges:
             self._installed_metaclass_call_edges.add(edge_key)
             meta_scope = solver.state.get_internal_scope(meta_obj)
@@ -320,13 +320,14 @@ class _ClassCallsMixin:
         if key in self._applied_default_metaclass_calls:
             return
         self._applied_default_metaclass_calls.add(key)
-        if len(call.args) >= 2 and getattr(class_obj.ir, "get_qualname", lambda: "")() in {
+        kw_names = {k for k, _ in call.kwargs}
+        if getattr(class_obj.ir, "get_qualname", lambda: "")() in {
             "enum.Enum",
             "enum.IntEnum",
             "enum.StrEnum",
             "enum.Flag",
             "enum.IntFlag",
-        }:
+        } and (len(call.args) >= 2 or any(call.starred) or "names" in kw_names or None in kw_names):
             self._handle_functional_enum_call(solver, scope, call, class_obj)
             return
         if solver._is_enum_class(class_obj):
@@ -348,26 +349,101 @@ class _ClassCallsMixin:
                 class_obj
             ):
                 return
-        if len(call.args) == 3 and not any(call.starred):
-            is_metaclass_subclass = any(
-                ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
-                for variant in solver.state.classes.variants(class_obj)
+        is_metaclass_subclass = any(
+            ref.kind is TypeRefKind.BUILTIN and ref.name == "type"
+            for variant in solver.state.classes.variants(class_obj)
+            for ref in variant.mro
+        )
+        if is_metaclass_subclass and (
+            (len(call.args) == 3 and not any(call.starred))
+            or (any(call.starred) and not call.kwargs)
+        ):
+            state = solver.state
+            has_custom_new = any(
+                ref.kind is TypeRefKind.USER
+                and isinstance(ref.target, ClassObject)
+                and (
+                    "__new__" in ref.target.ir.get_definitely_declared_names()
+                    or not state.raw_field_points_to(ref.target, attr("__new__")).is_empty()
+                )
+                for variant in state.classes.variants(class_obj)
                 for ref in variant.mro
             )
-            if is_metaclass_subclass:
-                has_custom_new = any(
-                    ref.kind is TypeRefKind.USER
-                    and isinstance(ref.target, ClassObject)
-                    and "__new__" in ref.target.ir.get_definitely_declared_names()
-                    for variant in solver.state.classes.variants(class_obj)
-                    for ref in variant.mro
-                )
-                if not has_custom_new:
+            if not has_custom_new:
+                # Reactively invoke custom ``Meta.__new__`` if it is assigned later.
+                for variant in state.classes.variants(class_obj):
+                    for ref in variant.mro:
+                        if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
+                            new_binding = solver.attributes.resolver._class_lookup_source(
+                                solver, ref.target, attr("__new__")
+                            )
+                            state.dependencies.subscribe_once_nonempty(
+                                (
+                                    "meta-late-new",
+                                    scope,
+                                    scope.context,
+                                    call,
+                                    class_obj,
+                                    ref.target,
+                                ),
+                                (new_binding,),
+                                lambda: solver._handle_class_instantiation(
+                                    scope, scope.context, call, class_obj
+                                ),
+                                already_nonempty=not state.get_points_to(new_binding).is_empty(),
+                            )
+                if len(call.args) == 3 and not any(call.starred):
                     solver._handle_dynamic_type_call(
                         scope, scope.context, call, metaclass_obj=class_obj
                     )
                     return
+                if self._dispatch_starred_dynamic_type_call(solver, scope, call, class_obj):
+                    return
         solver._handle_class_instantiation(scope, scope.context, call, class_obj)
+
+    def _dispatch_starred_dynamic_type_call(
+        self,
+        solver: "PointerSolver",
+        scope: "Scope",
+        call: "CallConstraint",
+        class_obj: "ClassObject",
+    ) -> bool:
+        """Handle 3-argument metaclass calls passed via ``*args``."""
+        state = solver.state
+        context = scope.context
+        if self._defer_unpack_dependent_call(
+            solver,
+            scope,
+            context,
+            call,
+            class_obj,
+            lambda: self._dispatch_starred_dynamic_type_call(solver, scope, call, class_obj),
+        ):
+            return True
+        slots, minimum, tail = self._positional_sources(
+            solver, scope, context, call, None, 3, 0, False
+        )
+        # Check whether 3 positional arguments are feasible.
+        if minimum > 3 or (not tail and any(not slot for slot in slots)):
+            return False
+        tok = stable_token((scope, context, call.call_site, class_obj, "starred-meta-type"))
+        arg_vars = []
+        for idx in range(3):
+            v = Variable(f"$meta_type_arg{idx}@{tok}", VariableKind.TEMPORARY)
+            v_ctx = state.get_variable(scope, context, v)
+            for src in slots[idx]:
+                state._add_var_points_flow(src, v_ctx)
+            arg_vars.append(v)
+        dyn_call = CallConstraint(
+            callee=call.callee,
+            args=tuple(arg_vars),
+            kwargs=(),
+            target=call.target,
+            call_site=call.call_site,
+            starred=(False, False, False),
+        )
+        solver._handle_dynamic_type_call(scope, context, dyn_call, metaclass_obj=class_obj)
+        return True
 
     def _handle_functional_enum_call(
         self,
@@ -377,18 +453,75 @@ class _ClassCallsMixin:
         enum_base_cls: "ClassObject",
     ) -> None:
         """Model the functional Enum API ``Enum(name, members)`` reactively."""
-        if call.target is None or len(call.args) < 2:
+        if call.target is None:
             return
         state = solver.state
         context = scope.context
         tok = stable_token((scope, context, call.call_site, enum_base_cls))
+        name_var = Variable(f"$func_enum_name_arg@{tok}", VariableKind.TEMPORARY)
+        names_var = Variable(f"$func_enum_names_arg@{tok}", VariableKind.TEMPORARY)
+        name_ctx = state.get_variable(scope, context, name_var)
+        names_ctx = state.get_variable(scope, context, names_var)
+
+        def collect_enum_args() -> None:
+            if any(call.starred):
+                slots, _minimum, _tail = self._positional_sources(
+                    solver, scope, context, call, None, 2, 0, True
+                )
+                for src in slots[0]:
+                    state._add_var_points_flow(src, name_ctx)
+                for src in slots[1]:
+                    state._add_var_points_flow(src, names_ctx)
+            else:
+                if len(call.args) >= 1:
+                    state._add_var_points_flow(
+                        state.get_variable(scope, context, call.args[0]), name_ctx
+                    )
+                if len(call.args) >= 2:
+                    state._add_var_points_flow(
+                        state.get_variable(scope, context, call.args[1]), names_ctx
+                    )
+            for kw_name, kw_var in call.kwargs:
+                kw_ctx = state.get_variable(scope, context, kw_var)
+                if kw_name == "value":
+                    state._add_var_points_flow(kw_ctx, name_ctx)
+                elif kw_name == "names":
+                    state._add_var_points_flow(kw_ctx, names_ctx)
+                elif kw_name is None:
+                    for kw_obj in state.get_points_to(kw_ctx):
+                        if isinstance(kw_obj, DictObject):
+                            state._add_var_points_flow(
+                                state.raw_field(scope, context, kw_obj, key("value")), name_ctx
+                            )
+                            state._add_var_points_flow(
+                                state.raw_field(scope, context, kw_obj, key("names")), names_ctx
+                            )
+                            unk = (
+                                elem_only()
+                                if kw_obj in state._precise_container_objects
+                                else elem()
+                            )
+                            unk_field = state.raw_field(scope, context, kw_obj, unk)
+                            state._add_var_points_flow(unk_field, name_ctx)
+                            state._add_var_points_flow(unk_field, names_ctx)
+
+        arg_sources = [state.get_variable(scope, context, a) for a in call.args]
+        arg_sources.extend(state.get_variable(scope, context, kw_v) for _, kw_v in call.kwargs)
+        collect_enum_args()
+        if arg_sources:
+            state.dependencies.subscribe(
+                ("func-enum-args", tok),
+                tuple(arg_sources),
+                collect_enum_args,
+                run_initial=False,
+            )
+
         base_var = Variable(f"$func_enum_base@{tok}", VariableKind.TEMPORARY)
         base_ctx = state.get_variable(scope, context, base_var)
         solver.handle_new_points_to(
             base_ctx, scope, PointsToSet.singleton(enum_base_cls, arena=state.arena)
         )
         cls_name = f"FunctionalEnum_{tok[:8]}"
-        name_ctx = state.get_variable(scope, context, call.args[0])
         for obj in state.get_points_to(name_ctx):
             if isinstance(obj, ConstantObject) and isinstance(obj.value, str) and obj.value:
                 cls_name = obj.value
@@ -469,8 +602,6 @@ class _ClassCallsMixin:
             val_field = state.raw_field(member_scope, context, member, attr("_value_"))
             if val_src is not None:
                 state._add_var_points_flow(val_src, val_field)
-
-        names_ctx = state.get_variable(scope, context, call.args[1])
 
         def watch(cell) -> None:
             if cell not in watched_cells:

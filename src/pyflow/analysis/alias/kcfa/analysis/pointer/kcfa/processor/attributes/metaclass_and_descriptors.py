@@ -8,7 +8,7 @@ from typing import Any, Optional, Set, TYPE_CHECKING
 
 from ...constraints import CallConstraint, LoadConstraint
 from ...context import CallSite, Ctx
-from ...heap_model import Field, key
+from ...heap_model import Field, attr, key
 from ...object import (
     AllocKind,
     AllocSite,
@@ -60,19 +60,75 @@ class _MetaclassAndDescriptorsMixin:
         """Expose metaclass attributes/operators (for example ``_CDataMeta.__mul__``) on classes."""
         state = solver.state
         class_scope = class_obj.container_scope
-        installed_metas: set = set()
+        installed_full_metas: set = set()
+        installed_data_metas: set = set()
+
+        def wire_meta_descriptor_read(desc_obj, m_obj, m_key) -> None:
+            desc_tok = stable_token(m_key, desc_obj)
+            desc_call_site = CallSite(
+                desc_obj.class_obj.ir,
+                scope_name=scope.stmt.get_qualname(),
+                index=zlib.crc32(repr(field).encode("utf-8")),
+            )
+            desc_var = self._make_temp_var("meta_desc", desc_call_site, desc_tok)
+            desc_ctx = state.get_variable(scope, target_ctx.context, desc_var)
+            solver.handle_new_points_to(
+                desc_ctx,
+                scope,
+                PointsToSet.singleton(desc_obj, arena=state.arena),
+            )
+            desc_get_var = self._make_temp_var("meta_desc_get", desc_call_site, desc_tok)
+            solver.add_constraint(
+                scope,
+                target_ctx.context,
+                LoadConstraint(
+                    base=desc_var,
+                    field=self._DUNDER_GET,
+                    target=desc_get_var,
+                ),
+            )
+            cls_inst_var = self._make_object_var(
+                solver,
+                scope,
+                class_obj,
+                "meta_desc_cls",
+                desc_call_site,
+                desc_tok,
+            )
+            meta_owner_var = self._make_object_var(
+                solver,
+                scope,
+                m_obj,
+                "meta_desc_owner",
+                desc_call_site,
+                desc_tok,
+            )
+            solver.special_methods.schedule(
+                scope,
+                target_ctx.context,
+                state.get_variable(scope, target_ctx.context, desc_get_var),
+                ("meta-descriptor-read", m_key, desc_obj),
+                lambda _callee, ci=cls_inst_var, mo=meta_owner_var: (ci, mo),
+                (),
+                target_ctx.content,
+                desc_call_site,
+            )
 
         def sync_metaclasses() -> None:
-            if (
+            shadowed = bool(
                 not implicit
                 and field.name
                 and self._class_mro_declares(solver, class_obj, field.name)
-            ):
-                return
+            )
             for meta_obj in self._metaclass_candidates(solver, class_obj):
-                if meta_obj in installed_metas:
-                    continue
-                installed_metas.add(meta_obj)
+                if shadowed:
+                    if meta_obj in installed_full_metas or meta_obj in installed_data_metas:
+                        continue
+                    installed_data_metas.add(meta_obj)
+                else:
+                    if meta_obj in installed_full_metas:
+                        continue
+                    installed_full_metas.add(meta_obj)
                 meta_binding = self._class_lookup_source(solver, meta_obj, field)
                 bind_guard = GuardNode(
                     lambda _edge, pts, m=meta_obj: pts.bind_to_holder(m, class_obj)
@@ -106,91 +162,45 @@ class _MetaclassAndDescriptorsMixin:
                     PointerFlowEdge(bind_guard, getters, PointerFlowKind.NORMAL)
                 )
                 meta_key = ("meta-attr", class_obj, meta_obj, field, target_ctx)
+                # Property getters on a metaclass are data descriptors and
+                # take precedence even when the class declares the same name.
                 self._connect_property_getters(solver, scope, getters, meta_key, target_ctx)
-                applied_descs: Set[AbstractObject] = set()
-
-                def apply_meta_descriptors(
-                    o_node=ordinary, m_obj=meta_obj, m_key=meta_key, seen=applied_descs
-                ) -> None:
-                    for desc_obj in state.get_points_to(o_node):
-                        if not isinstance(desc_obj, InstanceObject) or desc_obj in seen:
-                            continue
-                        if not (
-                            self._is_class_descriptor_candidate(solver, desc_obj)
-                            or self._is_builtin_property_descriptor(desc_obj)
-                        ):
-                            continue
-                        seen.add(desc_obj)
-                        desc_tok = stable_token(m_key, desc_obj)
-                        desc_call_site = CallSite(
-                            desc_obj.class_obj.ir,
-                            scope_name=scope.stmt.get_qualname(),
-                            index=zlib.crc32(repr(field).encode("utf-8")),
-                        )
-                        desc_var = self._make_temp_var("meta_desc", desc_call_site, desc_tok)
-                        desc_ctx = state.get_variable(scope, target_ctx.context, desc_var)
-                        solver.handle_new_points_to(
-                            desc_ctx,
-                            scope,
-                            PointsToSet.singleton(desc_obj, arena=state.arena),
-                        )
-                        desc_get_var = self._make_temp_var(
-                            "meta_desc_get", desc_call_site, desc_tok
-                        )
-                        solver.add_constraint(
-                            scope,
-                            target_ctx.context,
-                            LoadConstraint(
-                                base=desc_var,
-                                field=self._DUNDER_GET,
-                                target=desc_get_var,
+                state.on_each_object(
+                    ("meta-descriptors", meta_key, "data" if shadowed else "all"),
+                    ordinary,
+                    lambda desc_obj, m_obj=meta_obj, m_key=meta_key, sh=shadowed: (
+                        self._watch_descriptor_get(
+                            solver,
+                            desc_obj,
+                            ("meta-desc-magic", m_key, desc_obj, sh),
+                            lambda d=desc_obj, mo=m_obj, mk=m_key: wire_meta_descriptor_read(
+                                d, mo, mk
                             ),
+                            allow_builtin_property=True,
+                            require_data_descriptor=sh,
                         )
-                        cls_inst_var = self._make_object_var(
-                            solver,
-                            scope,
-                            class_obj,
-                            "meta_desc_cls",
-                            desc_call_site,
-                            desc_tok,
-                        )
-                        meta_owner_var = self._make_object_var(
-                            solver,
-                            scope,
-                            m_obj,
-                            "meta_desc_owner",
-                            desc_call_site,
-                            desc_tok,
-                        )
-                        solver.special_methods.schedule(
-                            scope,
-                            target_ctx.context,
-                            state.get_variable(scope, target_ctx.context, desc_get_var),
-                            ("meta-descriptor-read", m_key, desc_obj),
-                            lambda _callee, ci=cls_inst_var, mo=meta_owner_var: (ci, mo),
-                            (),
-                            target_ctx.content,
-                            desc_call_site,
-                        )
-
-                state.dependencies.subscribe(
-                    ("meta-descriptors", meta_key),
-                    (ordinary,),
-                    apply_meta_descriptors,
-                    run_initial=True,
+                    ),
+                    obj_types=InstanceObject,
+                    immediate=True,
                 )
-                state._add_points_flow_edge(
-                    PointerFlowEdge(
-                        ordinary,
-                        state.normal_node(target_ctx),
-                        PointerFlowKind.NORMAL,
+                if not shadowed:
+                    state._add_points_flow_edge(
+                        PointerFlowEdge(
+                            ordinary,
+                            state.normal_node(target_ctx),
+                            PointerFlowKind.NORMAL,
+                        )
                     )
-                )
 
         sync_metaclasses()
+        sources = [("class-variants", class_obj)]
+        if implicit:
+            sources.append(
+                state.raw_field(class_scope, class_obj.context, class_obj, self._DUNDER_CLASS)
+            )
         state.dependencies.subscribe(
             ("metaclass-attr-lookup-variants", class_obj, field, target_ctx),
-            (("class-variants", class_obj),),
+            tuple(sources),
             sync_metaclasses,
             run_initial=False,
         )
@@ -207,15 +217,26 @@ class _MetaclassAndDescriptorsMixin:
         state = solver.state
         class_scope = class_obj.container_scope
         candidates = []
+        seen: Set[ClassObject] = set()
         for variant in state.class_variants(class_obj):
             meta_ref = variant.metaclass
-            if meta_ref.kind is TypeRefKind.USER and isinstance(meta_ref.target, ClassObject):
+            if (
+                meta_ref.kind is TypeRefKind.USER
+                and isinstance(meta_ref.target, ClassObject)
+                and meta_ref.target not in seen
+            ):
+                seen.add(meta_ref.target)
                 candidates.append(meta_ref.target)
         for meta_var in class_obj.metaclass_variables:
             meta_ctx = state.get_variable(class_scope, class_scope.context, meta_var)
             for meta_obj in state.get_points_to(meta_ctx):
-                if isinstance(meta_obj, ClassObject):
+                if isinstance(meta_obj, ClassObject) and meta_obj not in seen:
+                    seen.add(meta_obj)
                     candidates.append(meta_obj)
+        for meta_obj in state.raw_field_points_to(class_obj, self._DUNDER_CLASS):
+            if isinstance(meta_obj, ClassObject) and meta_obj not in seen:
+                seen.add(meta_obj)
+                candidates.append(meta_obj)
         return candidates
 
     def _install_metaclass_getattr_hook(
@@ -229,17 +250,16 @@ class _MetaclassAndDescriptorsMixin:
         """Dispatch metaclass ``__getattr__(cls, name)`` when ``cls.<attr>`` is missing."""
         state = solver.state
         class_scope = class_obj.container_scope
+        watched_metas: set = set()
         dispatched: set = set()
+        attr_field = attr(attr_name)
 
-        def sync() -> None:
-            if self._class_mro_declares(solver, class_obj, attr_name):
+        def install_for_meta(meta_obj: ClassObject) -> None:
+            if meta_obj in dispatched:
                 return
-            for meta_obj in self._metaclass_candidates(solver, class_obj):
-                if meta_obj in dispatched:
-                    continue
-                if not self._class_mro_declares(solver, meta_obj, "__getattr__"):
-                    continue
-                dispatched.add(meta_obj)
+            dispatched.add(meta_obj)
+
+            def fire() -> None:
                 tok = stable_token((scope, target_ctx, class_obj, meta_obj, attr_name))
                 call_site = CallSite(
                     meta_obj.ir,
@@ -258,7 +278,7 @@ class _MetaclassAndDescriptorsMixin:
                 state._add_points_flow_edge(
                     PointerFlowEdge(bind_guard, state.normal_node(fn_ctx), PointerFlowKind.NORMAL)
                 )
-                name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
+                name_var = self._make_attr_name_var(solver, scope, attr_field, attr_name, call_site)
                 solver.special_methods.schedule(
                     scope,
                     target_ctx.context,
@@ -269,6 +289,33 @@ class _MetaclassAndDescriptorsMixin:
                     target_ctx.content,
                     call_site,
                 )
+
+            self._watch_class_attr_missing_or_deleted(
+                solver,
+                class_obj,
+                attr_field,
+                attr_name,
+                fire,
+                ("meta-getattr-missing", scope, target_ctx, class_obj, meta_obj, attr_name),
+            )
+
+        def sync() -> None:
+            for meta_obj in self._metaclass_candidates(solver, class_obj):
+                if meta_obj in watched_metas:
+                    continue
+                watched_metas.add(meta_obj)
+                hook_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_GETATTR)
+                if (
+                    self._class_mro_declares(solver, meta_obj, "__getattr__")
+                    or not state.get_points_to(hook_binding).is_empty()
+                ):
+                    install_for_meta(meta_obj)
+                else:
+                    state.dependencies.subscribe_once_nonempty(
+                        ("meta-getattr-present", scope, target_ctx, class_obj, meta_obj, attr_name),
+                        (hook_binding,),
+                        lambda m_obj=meta_obj: install_for_meta(m_obj),
+                    )
 
         sync()
         state.dependencies.subscribe(
@@ -303,43 +350,61 @@ class _MetaclassAndDescriptorsMixin:
         state = solver.state
         context = scope.context
         class_scope = class_obj.container_scope
+        watched_setattr: set = set()
         dispatched_setattr: set = set()
         dispatched_desc_write: set = set()
 
+        def install_setattr(meta_obj: ClassObject) -> None:
+            if meta_obj in dispatched_setattr:
+                return
+            dispatched_setattr.add(meta_obj)
+            tok = stable_token((scope, context, class_obj, meta_obj, attr_name, call_site))
+            fn_var = self._make_temp_var("meta_setattr_fn", call_site, tok)
+            fn_ctx = state.get_variable(scope, context, fn_var)
+            meta_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_SETATTR)
+            bind_guard = GuardNode(lambda _edge, pts, m=meta_obj: pts.bind_to_holder(m, class_obj))
+            state._add_points_flow_edge(
+                PointerFlowEdge(meta_binding, bind_guard, PointerFlowKind.NORMAL)
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(bind_guard, state.normal_node(fn_ctx), PointerFlowKind.NORMAL)
+            )
+            name_var = self._make_attr_name_var(solver, scope, attr_field, attr_name, call_site)
+            solver.special_methods.schedule(
+                scope,
+                context,
+                fn_ctx,
+                ("meta-setattr", scope, context, class_obj, meta_obj, attr_name, call_site),
+                lambda _callee, nv=name_var, sv=source_var: (nv, sv),
+                (),
+                None,
+                call_site,
+            )
+
         def sync() -> None:
             for meta_obj in self._metaclass_candidates(solver, class_obj):
-                if (
-                    not direct
-                    and meta_obj not in dispatched_setattr
-                    and self._class_mro_declares(solver, meta_obj, "__setattr__")
-                ):
-                    dispatched_setattr.add(meta_obj)
-                    tok = stable_token((scope, context, class_obj, meta_obj, attr_name, call_site))
-                    fn_var = self._make_temp_var("meta_setattr_fn", call_site, tok)
-                    fn_ctx = state.get_variable(scope, context, fn_var)
-                    meta_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_SETATTR)
-                    bind_guard = GuardNode(
-                        lambda _edge, pts, m=meta_obj: pts.bind_to_holder(m, class_obj)
-                    )
-                    state._add_points_flow_edge(
-                        PointerFlowEdge(meta_binding, bind_guard, PointerFlowKind.NORMAL)
-                    )
-                    state._add_points_flow_edge(
-                        PointerFlowEdge(
-                            bind_guard, state.normal_node(fn_ctx), PointerFlowKind.NORMAL
+                if not direct and meta_obj not in watched_setattr:
+                    watched_setattr.add(meta_obj)
+                    hook_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_SETATTR)
+                    if (
+                        self._class_mro_declares(solver, meta_obj, "__setattr__")
+                        or not state.get_points_to(hook_binding).is_empty()
+                    ):
+                        install_setattr(meta_obj)
+                    else:
+                        state.dependencies.subscribe_once_nonempty(
+                            (
+                                "meta-setattr-present",
+                                scope,
+                                context,
+                                class_obj,
+                                meta_obj,
+                                attr_name,
+                                call_site,
+                            ),
+                            (hook_binding,),
+                            lambda m_obj=meta_obj: install_setattr(m_obj),
                         )
-                    )
-                    name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-                    solver.special_methods.schedule(
-                        scope,
-                        context,
-                        fn_ctx,
-                        ("meta-setattr", scope, context, class_obj, meta_obj, attr_name, call_site),
-                        lambda _callee, nv=name_var, sv=source_var: (nv, sv),
-                        (),
-                        None,
-                        call_site,
-                    )
                 if meta_obj in dispatched_desc_write:
                     continue
                 dispatched_desc_write.add(meta_obj)
@@ -350,8 +415,6 @@ class _MetaclassAndDescriptorsMixin:
                 state._add_points_flow_edge(
                     PointerFlowEdge(meta_attr_binding, bind_guard, PointerFlowKind.NORMAL)
                 )
-                applied_setters: set = set()
-                applied_descs: Set[AbstractObject] = set()
                 write_key = (
                     "meta-write",
                     scope,
@@ -362,77 +425,66 @@ class _MetaclassAndDescriptorsMixin:
                     call_site,
                 )
 
-                def apply_meta_write(
-                    bg=bind_guard,
-                    m_obj=meta_obj,
-                    w_key=write_key,
-                    seen_setters=applied_setters,
-                    seen_descs=applied_descs,
-                ) -> None:
-                    for obj in state.get_points_to(bg):
-                        if isinstance(obj, MethodObject) and obj.ir.is_setter:
-                            if obj in seen_setters:
-                                continue
-                            seen_setters.add(obj)
-                            tok = stable_token(w_key, obj)
-                            callee_var = self._make_temp_var("meta_prop_setter", call_site, tok)
-                            callee_ctx = state.get_variable(scope, context, callee_var)
-                            solver.handle_new_points_to(
-                                callee_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
-                            )
-                            solver.add_constraint(
-                                scope,
-                                context,
-                                CallConstraint(
-                                    callee=callee_var,
-                                    args=(source_var,),
-                                    kwargs=(),
-                                    target=None,
-                                    call_site=call_site,
-                                ),
-                            )
-                        elif isinstance(obj, InstanceObject):
-                            if obj in seen_descs:
-                                continue
-                            if not (
-                                state.is_protocol_field_populated(obj, self._DUNDER_SET)
-                                or self._class_mro_declares(solver, obj.class_obj, "__set__")
-                            ):
-                                continue
-                            seen_descs.add(obj)
-                            tok = stable_token(w_key, obj)
-                            desc_var = self._make_temp_var("meta_desc_set_obj", call_site, tok)
-                            desc_ctx = state.get_variable(scope, context, desc_var)
-                            solver.handle_new_points_to(
-                                desc_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
-                            )
-                            set_fn_var = self._make_temp_var("meta_desc_set_fn", call_site, tok)
-                            solver.add_constraint(
-                                scope,
-                                context,
-                                LoadConstraint(
-                                    base=desc_var, field=self._DUNDER_SET, target=set_fn_var
-                                ),
-                            )
-                            cls_inst_var = self._make_object_var(
-                                solver, scope, class_obj, "meta_desc_set_cls", call_site, tok
-                            )
-                            solver.special_methods.schedule(
-                                scope,
-                                context,
-                                state.get_variable(scope, context, set_fn_var),
-                                ("meta-descriptor-write", w_key, obj),
-                                lambda _callee, ci=cls_inst_var, sv=source_var: (ci, sv),
-                                (),
-                                None,
-                                call_site,
-                            )
+                def wire_meta_desc_set(obj: "AbstractObject", w_key=write_key) -> None:
+                    tok = stable_token(w_key, obj)
+                    desc_var = self._make_temp_var("meta_desc_set_obj", call_site, tok)
+                    desc_ctx = state.get_variable(scope, context, desc_var)
+                    solver.handle_new_points_to(
+                        desc_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                    )
+                    set_fn_var = self._make_temp_var("meta_desc_set_fn", call_site, tok)
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=desc_var, field=self._DUNDER_SET, target=set_fn_var),
+                    )
+                    cls_inst_var = self._make_object_var(
+                        solver, scope, class_obj, "meta_desc_set_cls", call_site, tok
+                    )
+                    solver.special_methods.schedule(
+                        scope,
+                        context,
+                        state.get_variable(scope, context, set_fn_var),
+                        ("meta-descriptor-write", w_key, obj),
+                        lambda _callee, ci=cls_inst_var, sv=source_var: (ci, sv),
+                        (),
+                        None,
+                        call_site,
+                    )
 
-                state.dependencies.subscribe(
+                def apply_meta_write_obj(obj: "AbstractObject", w_key=write_key) -> None:
+                    if isinstance(obj, MethodObject) and obj.ir.is_setter:
+                        tok = stable_token(w_key, obj)
+                        callee_var = self._make_temp_var("meta_prop_setter", call_site, tok)
+                        callee_ctx = state.get_variable(scope, context, callee_var)
+                        solver.handle_new_points_to(
+                            callee_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            CallConstraint(
+                                callee=callee_var,
+                                args=(source_var,),
+                                kwargs=(),
+                                target=None,
+                                call_site=call_site,
+                            ),
+                        )
+                    elif isinstance(obj, InstanceObject):
+                        self._watch_descriptor_field(
+                            solver,
+                            obj,
+                            self._DUNDER_SET,
+                            ("meta-write-desc-magic", w_key, obj),
+                            lambda d=obj, wk=w_key: wire_meta_desc_set(d, wk),
+                        )
+
+                state.on_each_object(
                     ("meta-write-binding", write_key),
-                    (bind_guard,),
-                    apply_meta_write,
-                    run_initial=True,
+                    bind_guard,
+                    apply_meta_write_obj,
+                    immediate=True,
                 )
 
         sync()
@@ -465,43 +517,61 @@ class _MetaclassAndDescriptorsMixin:
         state = solver.state
         context = scope.context
         class_scope = class_obj.container_scope
+        watched_delattr: set = set()
         dispatched_delattr: set = set()
         dispatched_desc_del: set = set()
 
+        def install_delattr(meta_obj: ClassObject) -> None:
+            if meta_obj in dispatched_delattr:
+                return
+            dispatched_delattr.add(meta_obj)
+            tok = stable_token((scope, context, class_obj, meta_obj, attr_name, call_site))
+            fn_var = self._make_temp_var("meta_delattr_fn", call_site, tok)
+            fn_ctx = state.get_variable(scope, context, fn_var)
+            meta_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_DELATTR)
+            bind_guard = GuardNode(lambda _edge, pts, m=meta_obj: pts.bind_to_holder(m, class_obj))
+            state._add_points_flow_edge(
+                PointerFlowEdge(meta_binding, bind_guard, PointerFlowKind.NORMAL)
+            )
+            state._add_points_flow_edge(
+                PointerFlowEdge(bind_guard, state.normal_node(fn_ctx), PointerFlowKind.NORMAL)
+            )
+            name_var = self._make_attr_name_var(solver, scope, attr_field, attr_name, call_site)
+            solver.special_methods.schedule(
+                scope,
+                context,
+                fn_ctx,
+                ("meta-delattr", scope, context, class_obj, meta_obj, attr_name, call_site),
+                lambda _callee, nv=name_var: (nv,),
+                (),
+                None,
+                call_site,
+            )
+
         def sync() -> None:
             for meta_obj in self._metaclass_candidates(solver, class_obj):
-                if (
-                    not direct
-                    and meta_obj not in dispatched_delattr
-                    and self._class_mro_declares(solver, meta_obj, "__delattr__")
-                ):
-                    dispatched_delattr.add(meta_obj)
-                    tok = stable_token((scope, context, class_obj, meta_obj, attr_name, call_site))
-                    fn_var = self._make_temp_var("meta_delattr_fn", call_site, tok)
-                    fn_ctx = state.get_variable(scope, context, fn_var)
-                    meta_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_DELATTR)
-                    bind_guard = GuardNode(
-                        lambda _edge, pts, m=meta_obj: pts.bind_to_holder(m, class_obj)
-                    )
-                    state._add_points_flow_edge(
-                        PointerFlowEdge(meta_binding, bind_guard, PointerFlowKind.NORMAL)
-                    )
-                    state._add_points_flow_edge(
-                        PointerFlowEdge(
-                            bind_guard, state.normal_node(fn_ctx), PointerFlowKind.NORMAL
+                if not direct and meta_obj not in watched_delattr:
+                    watched_delattr.add(meta_obj)
+                    hook_binding = self._class_lookup_source(solver, meta_obj, self._DUNDER_DELATTR)
+                    if (
+                        self._class_mro_declares(solver, meta_obj, "__delattr__")
+                        or not state.get_points_to(hook_binding).is_empty()
+                    ):
+                        install_delattr(meta_obj)
+                    else:
+                        state.dependencies.subscribe_once_nonempty(
+                            (
+                                "meta-delattr-present",
+                                scope,
+                                context,
+                                class_obj,
+                                meta_obj,
+                                attr_name,
+                                call_site,
+                            ),
+                            (hook_binding,),
+                            lambda m_obj=meta_obj: install_delattr(m_obj),
                         )
-                    )
-                    name_var = self._make_const_name_var(solver, scope, attr_name, call_site)
-                    solver.special_methods.schedule(
-                        scope,
-                        context,
-                        fn_ctx,
-                        ("meta-delattr", scope, context, class_obj, meta_obj, attr_name, call_site),
-                        lambda _callee, nv=name_var: (nv,),
-                        (),
-                        None,
-                        call_site,
-                    )
                 if meta_obj in dispatched_desc_del:
                     continue
                 dispatched_desc_del.add(meta_obj)
@@ -512,8 +582,6 @@ class _MetaclassAndDescriptorsMixin:
                 state._add_points_flow_edge(
                     PointerFlowEdge(meta_attr_binding, bind_guard, PointerFlowKind.NORMAL)
                 )
-                applied_deleters: set = set()
-                applied_descs: Set[AbstractObject] = set()
                 del_key = (
                     "meta-delete",
                     scope,
@@ -524,76 +592,66 @@ class _MetaclassAndDescriptorsMixin:
                     call_site,
                 )
 
-                def apply_meta_delete(
-                    bg=bind_guard,
-                    d_key=del_key,
-                    seen_deleters=applied_deleters,
-                    seen_descs=applied_descs,
-                ) -> None:
-                    for obj in state.get_points_to(bg):
-                        if isinstance(obj, MethodObject) and obj.ir.is_deleter:
-                            if obj in seen_deleters:
-                                continue
-                            seen_deleters.add(obj)
-                            tok = stable_token(d_key, obj)
-                            callee_var = self._make_temp_var("meta_prop_deleter", call_site, tok)
-                            callee_ctx = state.get_variable(scope, context, callee_var)
-                            solver.handle_new_points_to(
-                                callee_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
-                            )
-                            solver.add_constraint(
-                                scope,
-                                context,
-                                CallConstraint(
-                                    callee=callee_var,
-                                    args=(),
-                                    kwargs=(),
-                                    target=None,
-                                    call_site=call_site,
-                                ),
-                            )
-                        elif isinstance(obj, InstanceObject):
-                            if obj in seen_descs:
-                                continue
-                            if not (
-                                state.is_protocol_field_populated(obj, self._DUNDER_DELETE)
-                                or self._class_mro_declares(solver, obj.class_obj, "__delete__")
-                            ):
-                                continue
-                            seen_descs.add(obj)
-                            tok = stable_token(d_key, obj)
-                            desc_var = self._make_temp_var("meta_desc_del_obj", call_site, tok)
-                            desc_ctx = state.get_variable(scope, context, desc_var)
-                            solver.handle_new_points_to(
-                                desc_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
-                            )
-                            del_fn_var = self._make_temp_var("meta_desc_del_fn", call_site, tok)
-                            solver.add_constraint(
-                                scope,
-                                context,
-                                LoadConstraint(
-                                    base=desc_var, field=self._DUNDER_DELETE, target=del_fn_var
-                                ),
-                            )
-                            cls_inst_var = self._make_object_var(
-                                solver, scope, class_obj, "meta_desc_del_cls", call_site, tok
-                            )
-                            solver.special_methods.schedule(
-                                scope,
-                                context,
-                                state.get_variable(scope, context, del_fn_var),
-                                ("meta-descriptor-delete", d_key, obj),
-                                lambda _callee, ci=cls_inst_var: (ci,),
-                                (),
-                                None,
-                                call_site,
-                            )
+                def wire_meta_desc_del(obj: "AbstractObject", d_key=del_key) -> None:
+                    tok = stable_token(d_key, obj)
+                    desc_var = self._make_temp_var("meta_desc_del_obj", call_site, tok)
+                    desc_ctx = state.get_variable(scope, context, desc_var)
+                    solver.handle_new_points_to(
+                        desc_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                    )
+                    del_fn_var = self._make_temp_var("meta_desc_del_fn", call_site, tok)
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        LoadConstraint(base=desc_var, field=self._DUNDER_DELETE, target=del_fn_var),
+                    )
+                    cls_inst_var = self._make_object_var(
+                        solver, scope, class_obj, "meta_desc_del_cls", call_site, tok
+                    )
+                    solver.special_methods.schedule(
+                        scope,
+                        context,
+                        state.get_variable(scope, context, del_fn_var),
+                        ("meta-descriptor-delete", d_key, obj),
+                        lambda _callee, ci=cls_inst_var: (ci,),
+                        (),
+                        None,
+                        call_site,
+                    )
 
-                state.dependencies.subscribe(
+                def apply_meta_delete_obj(obj: "AbstractObject", d_key=del_key) -> None:
+                    if isinstance(obj, MethodObject) and obj.ir.is_deleter:
+                        tok = stable_token(d_key, obj)
+                        callee_var = self._make_temp_var("meta_prop_deleter", call_site, tok)
+                        callee_ctx = state.get_variable(scope, context, callee_var)
+                        solver.handle_new_points_to(
+                            callee_ctx, scope, PointsToSet.singleton(obj, arena=state.arena)
+                        )
+                        solver.add_constraint(
+                            scope,
+                            context,
+                            CallConstraint(
+                                callee=callee_var,
+                                args=(),
+                                kwargs=(),
+                                target=None,
+                                call_site=call_site,
+                            ),
+                        )
+                    elif isinstance(obj, InstanceObject):
+                        self._watch_descriptor_field(
+                            solver,
+                            obj,
+                            self._DUNDER_DELETE,
+                            ("meta-delete-desc-magic", d_key, obj),
+                            lambda d=obj, dk=d_key: wire_meta_desc_del(d, dk),
+                        )
+
+                state.on_each_object(
                     ("meta-delete-binding", del_key),
-                    (bind_guard,),
-                    apply_meta_delete,
-                    run_initial=True,
+                    bind_guard,
+                    apply_meta_delete_obj,
+                    immediate=True,
                 )
 
         sync()
@@ -868,6 +926,106 @@ class _MetaclassAndDescriptorsMixin:
             return not solver.state.get_points_to(provider).is_empty()
         return False
 
+    def _is_definite_class_descriptor(self, solver: "PointerSolver", obj: "AbstractObject") -> bool:
+        """Order-independent check for definitely declared non-property descriptors."""
+        if self._is_builtin_property_descriptor(obj):
+            return False
+        if isinstance(obj, SuperObject):
+            return True
+        if isinstance(obj, InstanceObject):
+            return self._class_mro_declares(solver, obj.class_obj, "__get__")
+        return False
+
+    def _is_descriptor_field_ready(
+        self, solver: "PointerSolver", obj: "AbstractObject", magic_field: Field
+    ) -> bool:
+        state = solver.state
+        if state.is_protocol_field_populated(obj, magic_field):
+            return True
+        if isinstance(obj, InstanceObject):
+            if self._class_mro_declares(solver, obj.class_obj, magic_field.name):
+                return True
+            provider = self._class_lookup_source(solver, obj.class_obj, magic_field)
+            return not state.get_points_to(provider).is_empty()
+        return False
+
+    def _watch_descriptor_field(
+        self,
+        solver: "PointerSolver",
+        obj: "AbstractObject",
+        magic_field: Field,
+        tag,
+        on_ready,
+    ) -> None:
+        """Invoke ``on_ready()`` once ``obj`` (or its class) exposes ``magic_field``."""
+        state = solver.state
+        fired = False
+
+        def trigger() -> None:
+            nonlocal fired
+            if fired:
+                return
+            fired = True
+            on_ready()
+
+        if self._is_descriptor_field_ready(solver, obj, magic_field):
+            trigger()
+            return
+        state.register_protocol_field_listener(obj, magic_field, trigger)
+        if isinstance(obj, InstanceObject):
+            provider = self._class_lookup_source(solver, obj.class_obj, magic_field)
+            state.dependencies.subscribe_once_nonempty(
+                ("desc-field-ready", tag, magic_field),
+                (provider,),
+                trigger,
+            )
+
+    def _watch_descriptor_get(
+        self,
+        solver: "PointerSolver",
+        obj: "AbstractObject",
+        tag,
+        on_ready,
+        *,
+        allow_builtin_property: bool = False,
+        require_data_descriptor: bool = False,
+    ) -> None:
+        """Invoke ``on_ready()`` reactively when ``obj`` qualifies as a descriptor."""
+        if self._is_builtin_property_descriptor(obj):
+            if allow_builtin_property:
+                on_ready()
+            return
+        if isinstance(obj, SuperObject):
+            if not require_data_descriptor:
+                on_ready()
+            return
+        if not isinstance(obj, InstanceObject):
+            return
+        if not require_data_descriptor:
+            self._watch_descriptor_field(solver, obj, self._DUNDER_GET, tag, on_ready)
+            return
+        fired = False
+
+        def check_data() -> None:
+            nonlocal fired
+            if fired:
+                return
+            has_get = self._is_descriptor_field_ready(solver, obj, self._DUNDER_GET)
+            has_write = self._is_descriptor_field_ready(
+                solver, obj, self._DUNDER_SET
+            ) or self._is_descriptor_field_ready(solver, obj, self._DUNDER_DELETE)
+            if has_get and has_write:
+                fired = True
+                on_ready()
+
+        check_data()
+        if not fired:
+            self._watch_descriptor_field(solver, obj, self._DUNDER_GET, (tag, "get"), check_data)
+            self._watch_descriptor_field(solver, obj, self._DUNDER_SET, (tag, "set"), check_data)
+            self._watch_descriptor_field(
+                solver, obj, self._DUNDER_DELETE, (tag, "delete"), check_data
+            )
+
     def _watch_class_descriptor_magic(
         self,
         solver: "PointerSolver",
@@ -877,11 +1035,12 @@ class _MetaclassAndDescriptorsMixin:
         callback,
         *,
         instances_only: bool = False,
+        skip_builtin_property: bool = True,
     ) -> None:
         """Invoke ``callback()`` only if a class-binding object may expose ``magic_field``."""
         state = solver.state
         class_binding = self._class_lookup_source(solver, class_obj, attr_field)
-        watch_key = (class_binding, magic_field, instances_only)
+        watch_key = (class_binding, magic_field, instances_only, skip_builtin_property)
         entry = self._descriptor_magic_watchers.get(watch_key)
         if entry is None:
             entry = {
@@ -909,7 +1068,7 @@ class _MetaclassAndDescriptorsMixin:
                         continue
                     entry["observed"].add(obj)
                     if instances_only:
-                        if self._is_builtin_property_descriptor(obj):
+                        if skip_builtin_property and self._is_builtin_property_descriptor(obj):
                             continue
                         if isinstance(obj, SuperObject):
                             activate()
@@ -945,6 +1104,7 @@ class _MetaclassAndDescriptorsMixin:
                                 class_binding,
                                 magic_field,
                                 instances_only,
+                                skip_builtin_property,
                                 target_cls,
                             ),
                             (provider_binding,),
@@ -956,7 +1116,13 @@ class _MetaclassAndDescriptorsMixin:
             inspect_binding()
             if not entry["active"]:
                 state.dependencies.subscribe(
-                    ("desc-magic-binding", class_binding, magic_field, instances_only),
+                    (
+                        "desc-magic-binding",
+                        class_binding,
+                        magic_field,
+                        instances_only,
+                        skip_builtin_property,
+                    ),
                     (class_binding,),
                     inspect_binding,
                 )
@@ -1145,7 +1311,7 @@ class _MetaclassAndDescriptorsMixin:
             class_binding = self._class_lookup_source(solver, class_obj, field)
             plain_class_edge = GuardNode(
                 lambda _edge, pts: PointsToSet.from_objects(
-                    (obj for obj in pts if not self._is_class_descriptor_candidate(solver, obj)),
+                    (obj for obj in pts if not self._is_definite_class_descriptor(solver, obj)),
                     arena=state.arena,
                 )
             )
@@ -1171,21 +1337,26 @@ class _MetaclassAndDescriptorsMixin:
                 tok = f"{attr_tok}@{stable_token(class_obj, target_ctx)}"
                 descriptor_var = self._make_temp_var("cls_descriptor", call_site, tok)
                 descriptor_ctx = state.get_variable(scope, target_ctx.context, descriptor_var)
-                desc_guard = GuardNode(
-                    lambda _edge, pts: PointsToSet.from_objects(
-                        (obj for obj in pts if self._is_class_descriptor_candidate(solver, obj)),
-                        arena=state.arena,
+
+                def forward_desc(desc_obj: "AbstractObject") -> None:
+                    self._watch_descriptor_get(
+                        solver,
+                        desc_obj,
+                        ("class-desc-get-ready", lookup_key, desc_obj),
+                        lambda d=desc_obj: solver.handle_new_points_to(
+                            descriptor_ctx,
+                            scope,
+                            PointsToSet.singleton(d, arena=state.arena),
+                        ),
+                        allow_builtin_property=False,
                     )
-                )
-                state._add_points_flow_edge(
-                    PointerFlowEdge(class_binding, desc_guard, PointerFlowKind.NORMAL)
-                )
-                state._add_points_flow_edge(
-                    PointerFlowEdge(
-                        desc_guard,
-                        state.normal_node(descriptor_ctx),
-                        PointerFlowKind.NORMAL,
-                    )
+
+                state.on_each_object(
+                    ("class-desc-guard", lookup_key),
+                    class_binding,
+                    forward_desc,
+                    obj_types=(InstanceObject, SuperObject),
+                    immediate=True,
                 )
                 descriptor_get_var = self._make_temp_var("cls_descriptor_get", call_site, tok)
                 solver.add_constraint(
@@ -1252,6 +1423,75 @@ class _MetaclassAndDescriptorsMixin:
                     state.normal_node(target_ctx),
                     PointerFlowKind.NORMAL,
                 )
+            )
+
+            def install_dunder_descriptor_get() -> None:
+                attr_tok = self._attr_token(field.name if field.name is not None else "<dynamic>")
+                field_index = zlib.crc32(repr(field).encode("utf-8"))
+                call_site = CallSite(
+                    class_obj.ir,
+                    scope_name=scope.stmt.get_qualname(),
+                    index=field_index,
+                )
+                tok = f"{attr_tok}@{stable_token(class_obj, instance_obj, target_ctx)}"
+                descriptor_var = self._make_temp_var("inst_lookup_desc", call_site, tok)
+                descriptor_ctx = state.get_variable(scope, target_ctx.context, descriptor_var)
+
+                def forward_desc(desc_obj: "AbstractObject") -> None:
+                    self._watch_descriptor_get(
+                        solver,
+                        desc_obj,
+                        ("inst-lookup-desc-ready", lookup_key, desc_obj),
+                        lambda d=desc_obj: solver.handle_new_points_to(
+                            descriptor_ctx,
+                            scope,
+                            PointsToSet.singleton(d, arena=state.arena),
+                        ),
+                        allow_builtin_property=True,
+                    )
+
+                state.on_each_object(
+                    ("inst-lookup-desc-guard", lookup_key),
+                    ordinary,
+                    forward_desc,
+                    obj_types=(InstanceObject, SuperObject),
+                    immediate=True,
+                )
+                descriptor_get_var = self._make_temp_var("inst_lookup_desc_get", call_site, tok)
+                solver.add_constraint(
+                    scope,
+                    target_ctx.context,
+                    LoadConstraint(
+                        base=descriptor_var,
+                        field=self._DUNDER_GET,
+                        target=descriptor_get_var,
+                    ),
+                )
+                inst_var = self._make_object_var(
+                    solver, scope, instance_obj, "inst_lookup_desc_self", call_site, tok
+                )
+                cls_var = self._make_object_var(
+                    solver, scope, class_obj, "inst_lookup_desc_owner", call_site, tok
+                )
+                solver.special_methods.schedule(
+                    scope,
+                    target_ctx.context,
+                    state.get_variable(scope, target_ctx.context, descriptor_get_var),
+                    ("inst-lookup-descriptor-read", lookup_key),
+                    lambda _callee: (inst_var, cls_var),
+                    (),
+                    target_ctx.content,
+                    call_site,
+                )
+
+            self._watch_class_descriptor_magic(
+                solver,
+                class_obj,
+                field,
+                self._DUNDER_GET,
+                install_dunder_descriptor_get,
+                instances_only=True,
+                skip_builtin_property=False,
             )
 
         read = ClassMemberRead(field, target_ctx)

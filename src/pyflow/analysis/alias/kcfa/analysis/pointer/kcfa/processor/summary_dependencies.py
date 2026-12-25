@@ -137,6 +137,10 @@ class SummaryDependencies:
             for list_obj in added:
                 state.dependencies.notify_growth(("list-length-mutated", list_obj))
 
+        def _on_deleted_class_attrs(added):
+            for cls_obj, attr_field in added:
+                state.dependencies.notify_growth(("class-attr-deleted", cls_obj, attr_field))
+
         def _on_sequence_copy_sources(added):
             for seq_obj, entries in added.items():
                 for src_entry in entries:
@@ -172,6 +176,7 @@ class SummaryDependencies:
                 "dynamic_attr_written": _on_dynamic_attr_written,
                 "populated_protocol_fields": _on_protocol_fields,
                 "length_mutated_lists": _on_length_mutated_lists,
+                "deleted_class_attrs": _on_deleted_class_attrs,
                 "sequence_copy_sources": _on_sequence_copy_sources,
                 "class_variants": _on_class_variants,
                 "effective_base_sequences": lambda _added: state._builtin_base_name_cache.clear(),

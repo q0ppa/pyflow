@@ -167,6 +167,21 @@ class SuperResolveProcessor(Processor):
             PointsToSet.from_objects(resolved, state.arena),
         )
 
+    @staticmethod
+    def _enclosing_method_scope(scope: "Scope") -> "Scope":
+        """Walk out of nested functions/lambdas to the enclosing method scope."""
+        cur = scope
+        while (
+            cur.parent is not None
+            and isinstance(cur.stmt, IRScopeGraph)
+            and cur.stmt.lexical.kind == "function"
+            and not isinstance(cur.obj, MethodObject)
+            and isinstance(cur.parent.stmt, IRScopeGraph)
+            and cur.parent.stmt.lexical.kind == "function"
+        ):
+            cur = cur.parent
+        return cur
+
     def _implicit_source_cells(
         self,
         solver: "PointerSolver",
@@ -174,6 +189,7 @@ class SuperResolveProcessor(Processor):
     ) -> Iterable["Ctx[Any]"]:
         state = solver.state
         context = scope.context
+        method_scope = self._enclosing_method_scope(scope)
         cells = [
             state.get_variable(
                 scope,
@@ -181,19 +197,41 @@ class SuperResolveProcessor(Processor):
                 Variable(name="__class__", kind=VariableKind.CELL),
             )
         ]
-        if isinstance(scope.stmt, IRScopeGraph) and scope.stmt.lexical.kind == "function":
+        if method_scope is not scope:
+            cells.append(
+                state.get_variable(
+                    method_scope,
+                    method_scope.context,
+                    Variable(name="__class__", kind=VariableKind.CELL),
+                )
+            )
+        if (
+            isinstance(method_scope.stmt, IRScopeGraph)
+            and method_scope.stmt.lexical.kind == "function"
+        ):
             first_params = [
-                *(getattr(scope.stmt.args, "posonlyargs", ()) or ()),
-                *scope.stmt.args.args,
+                *(getattr(method_scope.stmt.args, "posonlyargs", ()) or ()),
+                *method_scope.stmt.args.args,
             ]
             if first_params:
+                param_name = first_params[0].arg
                 cells.append(
                     state.get_variable(
-                        scope,
-                        context,
+                        method_scope,
+                        method_scope.context,
                         Variable(
-                            name=first_params[0].arg,
+                            name=param_name,
                             kind=VariableKind.LOCAL,
+                        ),
+                    )
+                )
+                cells.append(
+                    state.get_variable(
+                        method_scope,
+                        method_scope.context,
+                        Variable(
+                            name=param_name,
+                            kind=VariableKind.CELL,
                         ),
                     )
                 )
@@ -205,21 +243,25 @@ class SuperResolveProcessor(Processor):
         scope: "Scope",
     ) -> tuple[tuple["AbstractObject", ...], tuple["AbstractObject", ...]]:
         state = solver.state
+        method_scope = self._enclosing_method_scope(scope)
         starts = []
         receivers = []
-        if isinstance(scope.obj, MethodObject):
-            defining_class = scope.obj.defining_class or scope.obj.class_obj
-            if defining_class is not None:
-                starts.append(defining_class)
-            if scope.obj.instance_obj is not None:
-                receivers.append(scope.obj.instance_obj)
+        for candidate_scope in (scope, method_scope):
+            if isinstance(candidate_scope.obj, MethodObject):
+                defining_class = candidate_scope.obj.defining_class or candidate_scope.obj.class_obj
+                if defining_class is not None:
+                    starts.append(defining_class)
+                if candidate_scope.obj.instance_obj is not None:
+                    receivers.append(candidate_scope.obj.instance_obj)
         cells = tuple(self._implicit_source_cells(solver, scope))
+        class_cell_count = 2 if method_scope is not scope else 1
         # The ``__class__`` cell may also carry the builtin ``type`` from a
         # ``cls.__class__`` read; only user classes are valid ``super()``
         # start types in this model.
-        starts.extend(obj for obj in state.get_points_to(cells[0]) if isinstance(obj, ClassObject))
-        if len(cells) > 1:
-            receivers.extend(state.get_points_to(cells[1]))
+        for cell in cells[:class_cell_count]:
+            starts.extend(obj for obj in state.get_points_to(cell) if isinstance(obj, ClassObject))
+        for cell in cells[class_cell_count:]:
+            receivers.extend(state.get_points_to(cell))
         return tuple(dict.fromkeys(starts)), tuple(dict.fromkeys(receivers))
 
     @staticmethod

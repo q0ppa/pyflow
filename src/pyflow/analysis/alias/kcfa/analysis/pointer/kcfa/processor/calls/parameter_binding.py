@@ -769,7 +769,7 @@ class _ParameterBindingMixin:
                                         call,
                                         kw_idx,
                                         src_obj,
-                                        callee_scope.obj,
+                                        kwarg_dict_obj,
                                     ),
                                     (k_ctx,),
                                     copy_cm_keys,
