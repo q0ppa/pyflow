@@ -29,9 +29,6 @@ TYPE_CHECKING = False
 
 
 class _UnionAlias:
-    def __init__(self, args):
-        self.__args__ = args if isinstance(args, tuple) else (args,)
-
     def __getitem__(self, parameters):
         return self
 
@@ -39,10 +36,14 @@ class _UnionAlias:
         return self
 
     def __or__(self, other):
-        return _UnionAlias((self, other))
+        alias = _UnionAlias()
+        alias.__args__ = (self, other)
+        return alias
 
     def __ror__(self, other):
-        return _UnionAlias((other, self))
+        alias = _UnionAlias()
+        alias.__args__ = (other, self)
+        return alias
 
 
 class _SpecialForm:
@@ -50,8 +51,6 @@ class _SpecialForm:
         self._name = name
 
     def __getitem__(self, parameters):
-        if self._name in ("Union", "Optional"):
-            return _UnionAlias(parameters)
         return self
 
     def __call__(self, *args, **kwargs):
@@ -64,9 +63,19 @@ class _SpecialForm:
         return self
 
 
+class _UnionForm(_SpecialForm):
+    def __getitem__(self, parameters):
+        # Allocate and populate ``__args__`` directly in the caller context so
+        # unrelated ``Union[...]``/``Optional[...]`` annotations do not collapse
+        # through a shared ``_UnionAlias.__init__`` frame under k=1.
+        alias = _UnionAlias()
+        alias.__args__ = parameters if isinstance(parameters, tuple) else (parameters,)
+        return alias
+
+
 Any = _SpecialForm("Any")
-Union = _SpecialForm("Union")
-Optional = _SpecialForm("Optional")
+Union = _UnionForm("Union")
+Optional = _UnionForm("Optional")
 Literal = _SpecialForm("Literal")
 Final = _SpecialForm("Final")
 ClassVar = _SpecialForm("ClassVar")

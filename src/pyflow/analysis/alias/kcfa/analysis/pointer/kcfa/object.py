@@ -1391,26 +1391,37 @@ def summarize_object(obj: "AbstractObject") -> "AbstractObject":
 
     base_ctx = obj.context
 
-    # If already a summary, keep the wrapper but re-truncate the inner context
     if isinstance(base_ctx, SummaryContext):
-        cached = _SUMMARY_CTX_CACHE.get(base_ctx)
-        if cached is None:
+        summary_ctx = _SUMMARY_CTX_CACHE.get(base_ctx)
+        if summary_ctx is None:
             inner_truncated = truncate_context(base_ctx.inner)
             if inner_truncated == base_ctx.inner:
-                cached = base_ctx
+                summary_ctx = base_ctx
             else:
-                cached = SummaryContext(inner_truncated)
+                summary_ctx = SummaryContext(inner_truncated)
             if len(_SUMMARY_CTX_CACHE) < 4096:
-                _SUMMARY_CTX_CACHE[base_ctx] = cached
-        if cached is base_ctx:
-            return obj
-        return _with_summary_context(obj, cached)
+                _SUMMARY_CTX_CACHE[base_ctx] = summary_ctx
+    else:
+        summary_ctx = _SUMMARY_CTX_CACHE.get(base_ctx)
+        if summary_ctx is None:
+            summary_ctx = SummaryContext(truncate_context(base_ctx))
+            if len(_SUMMARY_CTX_CACHE) < 4096:
+                _SUMMARY_CTX_CACHE[base_ctx] = summary_ctx
 
-    summary_ctx = _SUMMARY_CTX_CACHE.get(base_ctx)
-    if summary_ctx is None:
-        summary_ctx = SummaryContext(truncate_context(base_ctx))
-        if len(_SUMMARY_CTX_CACHE) < 4096:
-            _SUMMARY_CTX_CACHE[base_ctx] = summary_ctx
+    if type(obj) is BuiltinMethodObject:
+        summary_receiver = summarize_object(obj.receiver)
+        if (
+            summary_ctx is base_ctx
+            and summary_receiver is obj.receiver
+            and obj.receiver_var is None
+        ):
+            return obj
+        return BuiltinMethodObject(
+            summary_ctx, obj.alloc_site, obj.method_name, summary_receiver, None
+        )
+
+    if summary_ctx is base_ctx:
+        return obj
     return _with_summary_context(obj, summary_ctx)
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
@@ -668,6 +668,8 @@ class _IterationBuiltinsMixin:
             constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
             tuple_var = self._make_temp_var("zip_tuple", call)
             has_starred = any(call.starred)
+            if has_starred and len(call.args) == 1 and self._solver is not None:
+                return self._handle_single_star_zip(scope, context, call, tuple_var, constraints)
             if has_starred:
                 constraints.append(
                     AllocConstraint(
@@ -748,6 +750,158 @@ class _IterationBuiltinsMixin:
                     )
                 )
 
+        return constraints
+
+    def _handle_single_star_zip(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        tuple_var: "Variable",
+        constraints: List["Constraint"],
+    ) -> List["Constraint"]:
+        """Preserve positional slots for ``zip(*tuple_obj)`` when keys are precise."""
+        solver = self._solver
+        state = self.state
+        iterable_var = call.args[0]
+        alloc_constraint = self._alloc_precise_tuple(scope, context, tuple_var, call.stmt)
+        if alloc_constraint is not None:
+            constraints.append(alloc_constraint)
+        constraints.append(StoreConstraint(base=call.target, field=elem(), source=tuple_var))
+        tuple_objs = tuple(state.get_points_to(state.get_variable(scope, context, tuple_var)))
+
+        slot_vars: Dict[int, "Variable"] = {}
+        wired_edges: Set[Tuple[object, int]] = set()
+        watched_elem_only: Set[object] = set()
+        watched_next_key: Set[Tuple[object, int]] = set()
+        fallback_installed = False
+
+        def install_fallback() -> None:
+            nonlocal fallback_installed
+            if fallback_installed:
+                return
+            fallback_installed = True
+            for t_obj in tuple_objs:
+                state._precise_container_objects.discard(t_obj)
+            outer_var = self._make_temp_var("zip_star_outer_0", call)
+            inner_var = self._make_temp_var("zip_star_inner_0", call)
+            fb_constraints: List["Constraint"] = []
+            fb_constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope,
+                    context,
+                    call,
+                    iterable_var,
+                    outer_var,
+                    "zip_star_0",
+                    note_target=call.target,
+                )
+            )
+            fb_constraints.extend(
+                self._emit_iterable_elem_reads(
+                    scope,
+                    context,
+                    call,
+                    outer_var,
+                    inner_var,
+                    "zip_star_elem_0",
+                    note_target=call.target,
+                )
+            )
+            fb_constraints.append(StoreConstraint(base=tuple_var, field=elem(), source=inner_var))
+            fb_constraints.append(
+                StoreConstraint(base=tuple_var, field=elem_only(), source=inner_var)
+            )
+            for c in fb_constraints:
+                solver.add_constraint(scope, context, c)
+
+        def ensure_slot(pos: int) -> "Variable":
+            slot_var = slot_vars.get(pos)
+            if slot_var is None:
+                slot_var = self._make_temp_var(f"zip_star_slot_0_{pos}", call)
+                elem_var = self._make_temp_var(f"zip_star_pos_0_{pos}", call)
+                slot_vars[pos] = slot_var
+                pos_constraints: List["Constraint"] = []
+                pos_constraints.extend(
+                    self._emit_iterable_elem_reads(
+                        scope,
+                        context,
+                        call,
+                        slot_var,
+                        elem_var,
+                        f"zip_star_pos_0_{pos}",
+                        note_target=call.target,
+                    )
+                )
+                pos_constraints.append(
+                    StoreConstraint(base=tuple_var, field=key(pos), source=elem_var)
+                )
+                pos_constraints.append(
+                    StoreConstraint(base=tuple_var, field=elem(), source=elem_var)
+                )
+                for c in pos_constraints:
+                    solver.add_constraint(scope, context, c)
+            return slot_var
+
+        def sync_zip_star() -> None:
+            if fallback_installed:
+                return
+            iter_ctx = state.get_variable(scope, context, iterable_var)
+            for outer_obj in tuple(state.get_points_to(iter_ctx)):
+                if fallback_installed:
+                    return
+                if (
+                    not isinstance(outer_obj, TupleObject)
+                    or outer_obj not in state._precise_container_objects
+                ):
+                    install_fallback()
+                    return
+                if outer_obj not in watched_elem_only:
+                    watched_elem_only.add(outer_obj)
+                    elem_only_ctx = state.raw_field(scope, context, outer_obj, elem_only())
+                    if not state.get_points_to(elem_only_ctx).is_empty():
+                        install_fallback()
+                        return
+                    state.dependencies.subscribe(
+                        ("zip-star-elem-only", scope, context, call, outer_obj),
+                        (elem_only_ctx,),
+                        install_fallback,
+                        run_initial=False,
+                    )
+                pos = 0
+                while pos < 32:
+                    k_field = key(pos)
+                    fa = state._field_ctx_cache.get((outer_obj, k_field))
+                    if fa is None or state.get_points_to(fa).is_empty():
+                        watch_key = (outer_obj, pos)
+                        if watch_key not in watched_next_key:
+                            watched_next_key.add(watch_key)
+                            lookahead = state.raw_field(scope, context, outer_obj, k_field)
+                            state.dependencies.subscribe(
+                                ("zip-star-next-key", scope, context, call, outer_obj, pos),
+                                (lookahead,),
+                                sync_zip_star,
+                                run_initial=False,
+                            )
+                        break
+                    edge_key = (outer_obj, pos)
+                    if edge_key not in wired_edges:
+                        wired_edges.add(edge_key)
+                        slot_var = ensure_slot(pos)
+                        slot_ctx = state.get_variable(scope, context, slot_var)
+                        state._add_var_points_flow(fa, slot_ctx)
+                    pos += 1
+                else:
+                    install_fallback()
+                    return
+
+        self._defer_on_source(
+            ("zip-star", scope, context, call),
+            scope,
+            context,
+            iterable_var,
+            sync_zip_star,
+        )
         return constraints
 
     def _handle_map(

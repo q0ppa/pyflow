@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import statistics
 from typing import Any, Dict, FrozenSet, List, Sequence, Set, Tuple
@@ -73,26 +74,43 @@ def _percentile(values: Sequence[int | float], pct: float) -> float:
     return float(ordered[low] + (ordered[high] - ordered[low]) * (rank - low))
 
 
+_SCOPE_CACHE_VAR: ContextVar[Optional[Tuple[Dict[int, str], Dict[int, bool]]]] = ContextVar(
+    "_kcfa_stats_scope_cache", default=None
+)
+
+
 def _scope_filename(scope: Any) -> str:
+    caches = _SCOPE_CACHE_VAR.get()
+    if caches is not None:
+        cached = caches[0].get(id(scope))
+        if cached is not None:
+            return cached
     stmt = getattr(scope, "stmt", scope)
     module = getattr(scope, "module", None)
     mod_stmt = getattr(module, "stmt", None)
+    result = ""
     for node in (stmt, mod_stmt):
         if node is None:
             continue
         for attr_name in ("filename", "file", "co_filename"):
             val = getattr(node, attr_name, None)
             if val:
-                return str(val)
+                result = str(val)
+                break
+        if result:
+            break
         getter = getattr(node, "get_filename", None)
         if callable(getter):
             try:
                 val = getter()
                 if val:
-                    return str(val)
+                    result = str(val)
+                    break
             except Exception:
                 pass
-    return ""
+    if caches is not None:
+        caches[0][id(scope)] = result
+    return result
 
 
 def _is_stub_location(loc: str) -> bool:
@@ -100,8 +118,16 @@ def _is_stub_location(loc: str) -> bool:
 
 
 def _is_stub_scope(scope: Any) -> bool:
+    caches = _SCOPE_CACHE_VAR.get()
+    if caches is not None:
+        cached = caches[1].get(id(scope))
+        if cached is not None:
+            return cached
     filename = _scope_filename(scope).replace("\\", "/")
-    return _is_stub_location(filename)
+    result = _is_stub_location(filename)
+    if caches is not None:
+        caches[1][id(scope)] = result
+    return result
 
 
 def _scope_qualname(scope: Any) -> str:
@@ -1085,17 +1111,21 @@ def collect_statistics(
     result: Any, *, exclude_stubs: bool = True, max_alias_vars_per_scope: int = 25
 ) -> AnalysisStatistics:
     """Aggregate solver, call, attribute, alias and escape metrics."""
-    cg_metrics, _ = _evaluate_call_graph(result, exclude_stubs=exclude_stubs)
-    attr_metrics = _evaluate_attribute_safety(result, exclude_stubs=exclude_stubs)
-    bind_metrics, isinst_metrics = _evaluate_call_binding_and_isinstance(
-        result, exclude_stubs=exclude_stubs
-    )
-    alias_metrics = _evaluate_alias_and_points_to(
-        result,
-        exclude_stubs=exclude_stubs,
-        max_alias_vars_per_scope=max_alias_vars_per_scope,
-    )
-    escape_metrics = _evaluate_escape(result, exclude_stubs=exclude_stubs)
+    token = _SCOPE_CACHE_VAR.set(({}, {}))
+    try:
+        cg_metrics, _ = _evaluate_call_graph(result, exclude_stubs=exclude_stubs)
+        attr_metrics = _evaluate_attribute_safety(result, exclude_stubs=exclude_stubs)
+        bind_metrics, isinst_metrics = _evaluate_call_binding_and_isinstance(
+            result, exclude_stubs=exclude_stubs
+        )
+        alias_metrics = _evaluate_alias_and_points_to(
+            result,
+            exclude_stubs=exclude_stubs,
+            max_alias_vars_per_scope=max_alias_vars_per_scope,
+        )
+        escape_metrics = _evaluate_escape(result, exclude_stubs=exclude_stubs)
+    finally:
+        _SCOPE_CACHE_VAR.reset(token)
 
     stats = result.statistics()
     raw_modules = stats.get("modules")

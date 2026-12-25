@@ -1060,14 +1060,36 @@ class _ReflectionBuiltinsMixin:
             state._add_var_points_flow(unknown_name, dynamic)
         state._add_var_points_flow(dynamic, values)
 
+        dynamic_sources: List[Any] = []
+        dynamic_wired = False
+
+        def wire_dynamic_sources() -> None:
+            nonlocal dynamic_wired
+            if dynamic_wired or state.get_points_to(dynamic).is_empty():
+                return
+            dynamic_wired = True
+            for src in dynamic_sources:
+                state._add_var_points_flow(dynamic, src)
+
+        state.dependencies.subscribe(
+            ("module-namespace-dynamic", module_scope, namespace),
+            (dynamic,),
+            wire_dynamic_sources,
+            run_initial=True,
+        )
+
         def bind(name):
             source = state.get_variable(module_scope, context, Variable(name, VariableKind.GLOBAL))
             cell = state.raw_field(module_scope, context, namespace, key(name))
             state._add_var_points_flow(source, cell)
             state._add_var_points_flow(cell, source)
             state._add_var_points_flow(source, values)
-            # Unknown-key writes can also supply a later bare global load.
-            state._add_var_points_flow(dynamic, source)
+            # Only broadcast dynamic unknown-key writes into global bindings once
+            # such a write actually occurs (keeps read-only globals() clean).
+            if dynamic_wired:
+                state._add_var_points_flow(dynamic, source)
+            else:
+                dynamic_sources.append(source)
 
         declared = self._collect_scope_names(module_scope)
         for name in sorted(declared):

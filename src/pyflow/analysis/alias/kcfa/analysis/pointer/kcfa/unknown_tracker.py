@@ -94,11 +94,14 @@ class UnknownTracker:
 
     records: List[UnknownRecord] = field(default_factory=list)
     counts_by_kind: Dict[UnknownKind, int] = field(default_factory=dict)
+    _seen_keys: set[tuple[UnknownKind, str, str, Optional[str]]] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
 
     def record(
         self, kind: UnknownKind, location: str, message: str, context: Optional[str] = None
     ) -> None:
-        """Record an unknown resolution failure.
+        """Record an unknown resolution failure (deduplicated by exact event key).
 
         Args:
             kind: Category of unknown failure
@@ -106,6 +109,10 @@ class UnknownTracker:
             message: Descriptive message
             context: Optional additional context
         """
+        key = (kind, location, message, context)
+        if key in self._seen_keys:
+            return
+        self._seen_keys.add(key)
         record = UnknownRecord(kind, location, message, context)
         self.records.append(record)
         self.counts_by_kind[kind] = self.counts_by_kind.get(kind, 0) + 1

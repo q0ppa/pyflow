@@ -1,22 +1,10 @@
-def _str_repl(match):
-    return match.string
-
-
 class Match:
-    def __init__(self, pattern, string, pos=0, endpos=None):
-        self.re = pattern
-        self.string = string
-        self.pos = pos
-        self.endpos = endpos if endpos is not None else len(string)
-        self.lastindex = 0
-        self.lastgroup = None
-
     def group(self, *args):
         if not args:
             return self.string
         if len(args) == 1:
             return self.string
-        return tuple([self.string] * len(args))
+        return tuple(iter([self.string]))
 
     def __getitem__(self, group):
         if self.lastindex is None:
@@ -49,20 +37,35 @@ class Match:
 
 
 class Pattern:
-    def __init__(self, pattern, flags=0):
-        self.pattern = pattern
-        self.flags = flags
-        self.groups = 0
-        self.groupindex = {}
-
     def match(self, string, pos=0, endpos=None):
-        return Match(self, string, pos, endpos)
+        m = Match()
+        m.re = self
+        m.string = string
+        m.pos = pos
+        m.endpos = endpos if endpos is not None else len(string)
+        m.lastindex = 0
+        m.lastgroup = None
+        return m
 
     def fullmatch(self, string, pos=0, endpos=None):
-        return Match(self, string, pos, endpos)
+        m = Match()
+        m.re = self
+        m.string = string
+        m.pos = pos
+        m.endpos = endpos if endpos is not None else len(string)
+        m.lastindex = 0
+        m.lastgroup = None
+        return m
 
     def search(self, string, pos=0, endpos=None):
-        return Match(self, string, pos, endpos)
+        m = Match()
+        m.re = self
+        m.string = string
+        m.pos = pos
+        m.endpos = endpos if endpos is not None else len(string)
+        m.lastindex = 0
+        m.lastgroup = None
+        return m
 
     def findall(self, string, pos=0, endpos=None):
         results = []
@@ -71,7 +74,14 @@ class Pattern:
         return results
 
     def finditer(self, string, pos=0, endpos=None):
-        return [Match(self, string, pos, endpos)]
+        m = Match()
+        m.re = self
+        m.string = string
+        m.pos = pos
+        m.endpos = endpos if endpos is not None else len(string)
+        m.lastindex = 0
+        m.lastgroup = None
+        return [m]
 
     def split(self, string, maxsplit=0):
         results = []
@@ -80,16 +90,31 @@ class Pattern:
         return results
 
     def sub(self, repl, string, count=0):
-        cb = repl
-        if not callable(repl):
-            cb = _str_repl
         if callable(repl):
-            return cb(Match(self, string))
-        return repl
+            m = Match()
+            m.re = self
+            m.string = string
+            m.pos = 0
+            m.endpos = len(string)
+            m.lastindex = 0
+            m.lastgroup = None
+            return repl(m)
+        if isinstance(repl, (str, bytes, bytearray)):
+            return repl
 
     def subn(self, repl, string, count=0):
-        result = self.sub(repl, string, count)
-        return (result, 1)
+        if callable(repl):
+            m = Match()
+            m.re = self
+            m.string = string
+            m.pos = 0
+            m.endpos = len(string)
+            m.lastindex = 0
+            m.lastgroup = None
+            return (repl(m), 1)
+        if isinstance(repl, (str, bytes, bytearray)):
+            return (repl, 1)
+        return (string, 1)
 
     @classmethod
     def __class_getitem__(cls, item):
@@ -97,39 +122,129 @@ class Pattern:
 
 
 def compile(pattern, flags=0):
-    return Pattern(pattern, flags)
+    p = Pattern()
+    p.pattern = pattern
+    p.flags = flags
+    p.groups = 0
+    p.groupindex = {}
+    return p
 
 
 def match(pattern, string, flags=0):
-    return Pattern(pattern, flags).match(string)
+    p = Pattern()
+    p.pattern = pattern
+    p.flags = flags
+    p.groups = 0
+    p.groupindex = {}
+    m = Match()
+    m.re = p
+    m.string = string
+    m.pos = 0
+    m.endpos = len(string)
+    m.lastindex = 0
+    m.lastgroup = None
+    return m
 
 
 def fullmatch(pattern, string, flags=0):
-    return Pattern(pattern, flags).fullmatch(string)
+    p = Pattern()
+    p.pattern = pattern
+    p.flags = flags
+    p.groups = 0
+    p.groupindex = {}
+    m = Match()
+    m.re = p
+    m.string = string
+    m.pos = 0
+    m.endpos = len(string)
+    m.lastindex = 0
+    m.lastgroup = None
+    return m
 
 
 def search(pattern, string, flags=0):
-    return Pattern(pattern, flags).search(string)
+    p = Pattern()
+    p.pattern = pattern
+    p.flags = flags
+    p.groups = 0
+    p.groupindex = {}
+    m = Match()
+    m.re = p
+    m.string = string
+    m.pos = 0
+    m.endpos = len(string)
+    m.lastindex = 0
+    m.lastgroup = None
+    return m
 
 
 def findall(pattern, string, flags=0):
-    return Pattern(pattern, flags).findall(string)
+    results = []
+    results.append(string)
+    results.append(tuple(iter([string])))
+    return results
 
 
 def finditer(pattern, string, flags=0):
-    return Pattern(pattern, flags).finditer(string)
+    p = Pattern()
+    p.pattern = pattern
+    p.flags = flags
+    p.groups = 0
+    p.groupindex = {}
+    m = Match()
+    m.re = p
+    m.string = string
+    m.pos = 0
+    m.endpos = len(string)
+    m.lastindex = 0
+    m.lastgroup = None
+    return [m]
 
 
 def split(pattern, string, maxsplit=0, flags=0):
-    return Pattern(pattern, flags).split(string, maxsplit)
+    results = []
+    results.append(string)
+    results.append(None)
+    return results
 
 
 def sub(pattern, repl, string, count=0, flags=0):
-    return Pattern(pattern, flags).sub(repl, string, count)
+    if callable(repl):
+        p = Pattern()
+        p.pattern = pattern
+        p.flags = flags
+        p.groups = 0
+        p.groupindex = {}
+        m = Match()
+        m.re = p
+        m.string = string
+        m.pos = 0
+        m.endpos = len(string)
+        m.lastindex = 0
+        m.lastgroup = None
+        return repl(m)
+    if isinstance(repl, (str, bytes, bytearray)):
+        return repl
 
 
 def subn(pattern, repl, string, count=0, flags=0):
-    return Pattern(pattern, flags).subn(repl, string, count)
+    if callable(repl):
+        p = Pattern()
+        p.pattern = pattern
+        p.flags = flags
+        p.groups = 0
+        p.groupindex = {}
+        m = Match()
+        m.re = p
+        m.string = string
+        m.pos = 0
+        m.endpos = len(string)
+        m.lastindex = 0
+        m.lastgroup = None
+        return (repl(m), 1)
+    if isinstance(repl, (str, bytes, bytearray)):
+        return (repl, 1)
+    return (string, 1)
 
 
 def escape(pattern):

@@ -76,7 +76,7 @@ from ..solver_interface import ISolverQuery
 from ..stable_key import stable_token
 from ..state import PointerAnalysisState
 from ..unknown_tracker import UnknownKind, UnknownTracker
-from ..variable import Variable, VariableFactory, VariableKind
+from ..variable import FieldAccess, Variable, VariableFactory, VariableKind
 
 from .modules import _SolverModulesMixin
 from .query import SolverQuery
@@ -242,6 +242,38 @@ def _class_body_may_execute_or_read(class_scope: IRScopeGraph, candidates: Set[s
                 if reg.name in candidates:
                     return True
     return False
+
+
+def _compact_node_location(node: "PointerFlowNode") -> str:
+    """Format a PFG node compactly without stringifying embedded IR graphs."""
+    if not isinstance(node, NormalNode):
+        return f"{type(node).__name__}:{stable_token(node)[:12]}"
+    cvar = node.var
+    scope = cvar.scope
+    scope_stmt = getattr(scope, "stmt", None)
+    qualname = getattr(scope_stmt, "get_qualname", None)
+    if callable(qualname):
+        scope_label = str(qualname())
+    else:
+        scope_label = str(getattr(scope, "name", None) or type(scope).__name__)
+    content = cvar.content
+    if isinstance(content, FieldAccess):
+        obj = content.obj
+        alloc_site = getattr(obj, "alloc_site", None)
+        stmt = getattr(alloc_site, "stmt", None)
+        stmt_q = getattr(stmt, "get_qualname", None)
+        if callable(stmt_q):
+            site_label = str(stmt_q())
+        elif stmt is None:
+            site_label = "None"
+        else:
+            site_label = str(getattr(stmt, "name", None) or type(stmt).__name__)
+        kind = getattr(getattr(alloc_site, "kind", None), "value", "unknown")
+        return (
+            f"{scope_label}::{type(obj).__name__}({kind}:{site_label})"
+            f"{content.field}#{stable_token(content)[:12]}"
+        )
+    return f"{scope_label}::{content}"
 
 
 class PointerSolver(_SolverModulesMixin):
@@ -1569,18 +1601,24 @@ class PointerSolver(_SolverModulesMixin):
         widened: bool,
     ) -> None:
         """Apply a new points-to delta to one member of a collapsed SCC."""
-        if diff.is_empty():
-            return
         member_scope = member_node.var.scope or fallback_scope
         if widened:
             self.state.replace_points_to(member_node, pts)
-        else:
-            self.state.set_points_to(member_node, diff)
-        self.processor.handle_pts(self, member_node.var, member_scope, diff)
-        if widened:
+            if diff.is_empty():
+                self.state.replace_points_to(member_node.var, pts)
+                return
+            self.processor.handle_pts(self, member_node.var, member_scope, diff)
             self.state.replace_points_to(member_node.var, pts)
-        else:
-            self.state.set_points_to(member_node.var, diff)
+            for constraint_scope, constraint in self.state.constraints.iter_scoped_by_variable(
+                member_node.var
+            ):
+                self._apply_constraint(constraint_scope, member_node.var, constraint, diff)
+            return
+        if diff.is_empty():
+            return
+        self.state.set_points_to(member_node, diff)
+        self.processor.handle_pts(self, member_node.var, member_scope, diff)
+        self.state.set_points_to(member_node.var, diff)
         for constraint_scope, constraint in self.state.constraints.iter_scoped_by_variable(
             member_node.var
         ):
@@ -1649,6 +1687,56 @@ class PointerSolver(_SolverModulesMixin):
                 succ_scope = succ_rep.var.scope if isinstance(succ_rep, NormalNode) else None
                 self.state._worklist.add((succ_scope, succ_rep, delta))
 
+    def _hydrate_scc_payload(
+        self,
+        payload,
+        *,
+        summary,
+        module_ir,
+        is_summary_solver: bool,
+        handle_closability: bool,
+    ) -> None:
+        super()._hydrate_scc_payload(
+            payload,
+            summary=summary,
+            module_ir=module_ir,
+            is_summary_solver=is_summary_solver,
+            handle_closability=handle_closability,
+        )
+        pfg = self.state.pointer_flow_graph
+        redirs = pfg._redirections
+        if not redirs:
+            return
+        state = self.state
+        env = state._env
+        empty_pts = state._empty_pts
+        for member, rep in list(redirs.items()):
+            m_var = member.var
+            r_var = rep.var
+            m_var_pts = env.get(m_var, empty_pts)
+            m_node_pts = env.get(member, empty_pts)
+            r_pts = env.get(r_var, empty_pts)
+            var_differs = m_var_pts is not r_pts and m_var_pts != r_pts
+            node_differs = (
+                m_node_pts is not empty_pts and m_node_pts is not r_pts and m_node_pts != r_pts
+            )
+            if not var_differs and not node_differs:
+                continue
+            # Hydrated summaries can write directly into a redirected SCC
+            # member whose outgoing edges moved to ``rep``. Forward any unseen
+            # facts through ``rep`` on the worklist and align ``member`` to
+            # ``rep`` so ``scc_values`` holds even when ``rep`` is widened.
+            delta = m_var_pts - r_pts
+            if m_node_pts is not empty_pts:
+                delta = delta.union(m_node_pts - r_pts)
+            if not delta.is_empty():
+                node_scope = r_var.scope if isinstance(rep, NormalNode) else None
+                state._worklist.add((node_scope, rep, delta))
+            if node_differs:
+                state.replace_points_to(member, r_pts)
+            if var_differs:
+                state.replace_points_to(m_var, r_pts)
+
     def _apply_dynamic(
         self, scope: "Scope", node: "PointerFlowNode", pts: "PointsToSet"
     ) -> "PointerAnalysisState":
@@ -1656,9 +1744,11 @@ class PointerSolver(_SolverModulesMixin):
         node = pfg.get_representative(node)
         if isinstance(node, NormalNode):
             assert isinstance(node.var, Ctx), f"node.var must be a Ctx, but got {type(node.var)}"
+        current_node_pts = self.state.get_points_to(node)
         pts, diff = self._widen_points_to_if_needed(node, pts)
-        if not diff.is_empty():
-            widened = node in self._widened_points_to_nodes
+        widened = node in self._widened_points_to_nodes
+        node_changed = widened and pts != current_node_pts
+        if not diff.is_empty() or node_changed:
             if isinstance(node, NormalNode):
                 for member_node in pfg.equivalence_members(node):
                     member_diff = (
@@ -1672,13 +1762,14 @@ class PointerSolver(_SolverModulesMixin):
             else:
                 self.state.set_points_to(node, diff)
 
-            for succ, succ_pts in pfg.propagate(node, diff):
-                succ_rep = pfg.get_representative(succ)
-                succ_pts = succ_pts - self.state.get_points_to(succ_rep)
-                if succ_pts.is_empty():
-                    continue
-                succ_scope = succ_rep.var.scope if isinstance(succ_rep, NormalNode) else None
-                self.state._worklist.add((succ_scope, succ_rep, succ_pts))
+            if not diff.is_empty():
+                for succ, succ_pts in pfg.propagate(node, diff):
+                    succ_rep = pfg.get_representative(succ)
+                    succ_pts = succ_pts - self.state.get_points_to(succ_rep)
+                    if succ_pts.is_empty():
+                        continue
+                    succ_scope = succ_rep.var.scope if isinstance(succ_rep, NormalNode) else None
+                    self.state._worklist.add((succ_scope, succ_rep, succ_pts))
         return self.state
 
     def _widen_points_to_if_needed(
@@ -1730,7 +1821,7 @@ class PointerSolver(_SolverModulesMixin):
             )
             self._unknown_tracker.record(
                 UnknownKind.POINTS_TO_WIDENING,
-                str(node),
+                _compact_node_location(node),
                 reason,
             )
             if isinstance(node, NormalNode):

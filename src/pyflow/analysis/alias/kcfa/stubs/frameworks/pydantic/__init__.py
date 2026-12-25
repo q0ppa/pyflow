@@ -35,7 +35,9 @@ class FieldInfo:
         self.metadata = {}
 
     def __get__(self, instance, owner=None):
-        return self.default
+        val = self.default
+        if not isinstance(val, _MissingSentinel):
+            return val
 
 
 class BaseModel:
