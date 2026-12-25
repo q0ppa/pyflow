@@ -22,6 +22,7 @@ from pyflow.ir.canonical import (
     IRInstr,
     LoadAttr,
     LoadSubscr,
+    MakeClass,
     Phi,
     Reg,
     StorageKind,
@@ -223,45 +224,100 @@ class _AssignmentsTranslationMixin:
         ]
         return elem_var, constraints
 
-    def _graph_has_external_global_write(self, g, name: str) -> bool:
-        if g.lexical.has_dynamic_exec:
-            return True
+    def _is_pure_empty_class_graph(self, sub_graph) -> bool:
+        if sub_graph is None or sub_graph.subscopes:
+            return False
+        meta = sub_graph.class_meta
+        if meta is None or meta.bases or meta.keywords or meta.decorators:
+            return False
+        return all(not b.instrs for b in sub_graph.blocks)
+
+    def _safe_global_defs_in_pure_prefix(
+        self, g, op: Reg, use_instr: Optional[IRInstr]
+    ) -> Optional[List[IRInstr]]:
+        """Allow module-level ``GLOBAL_SLOT`` defs only when no external code can run first."""
+        if use_instr is None or g.lexical.kind != "module" or g.lexical.has_dynamic_exec:
+            return None
         stack = list(g.subscopes)
         while stack:
             sub = stack.pop()
-            if sub.lexical.has_dynamic_exec or name in sub.lexical.globals:
-                return True
+            if sub.lexical.has_dynamic_exec or op.name in sub.lexical.globals:
+                return None
             stack.extend(sub.subscopes)
-        return False
+        entry_blk = next((b for b in g.blocks if b.block_id == g.entry_block), None)
+        if entry_blk is None:
+            return None
+        use_idx = next((idx for idx, ins in enumerate(entry_blk.instrs) if ins is use_instr), None)
+        if use_idx is None:
+            return None
+        writes_by_name: dict[str, List[IRInstr]] = {}
+        for _, ins in g.iter_instrs():
+            tgt = getattr(ins, "target", None)
+            if isinstance(tgt, Reg):
+                writes_by_name.setdefault(tgt.name, []).append(ins)
+        op_defs = writes_by_name.get(op.name, [])
+        if len(op_defs) != 1 or not any(ins is op_defs[0] for ins in entry_blk.instrs[:use_idx]):
+            return None
+        pure_class_names: set[str] = set()
+        for pre in entry_blk.instrs[:use_idx]:
+            if isinstance(pre, MakeClass):
+                tgt = pre.target
+                if (
+                    isinstance(tgt, Reg)
+                    and tgt.storage is StorageKind.GLOBAL_SLOT
+                    and len(writes_by_name.get(tgt.name, ())) == 1
+                    and self._is_pure_empty_class_graph(
+                        self._subscope_graphs.get(pre.scope_qualname)
+                    )
+                ):
+                    pure_class_names.add(tgt.name)
+                    continue
+                return None
+            if isinstance(pre, Call):
+                if (
+                    not pre.pos_args
+                    and not pre.kw_args
+                    and isinstance(pre.callee, Reg)
+                    and pre.callee.storage is StorageKind.GLOBAL_SLOT
+                    and pre.callee.name in pure_class_names
+                ):
+                    continue
+                return None
+            if isinstance(pre, AllocSequence):
+                if any(is_starred for _, is_starred in pre.elements):
+                    return None
+                continue
+            if isinstance(pre, AllocDict):
+                if any(
+                    ek is None
+                    or not isinstance(ek, ConstOperand)
+                    or not isinstance(ek.value, (str, int, float, bool, type(None)))
+                    for ek, _ in pre.entries
+                ):
+                    return None
+                continue
+            if isinstance(pre, (AssignConst, AllocSlice, Copy)):
+                continue
+            return None
+        return op_defs
 
-    def _safe_defs_for_reg(self, op: Reg) -> Optional[List[IRInstr]]:
+    def _safe_defs_for_reg(
+        self, op: Reg, use_instr: Optional[IRInstr] = None
+    ) -> Optional[List[IRInstr]]:
         g = self._current_graph
         if g is None:
             return None
         if op.storage in (StorageKind.LOCAL_SSA, StorageKind.TEMPORARY):
             return [ins for _, ins in g.iter_instrs() if getattr(ins, "target", None) == op]
-        if op.storage is StorageKind.GLOBAL_SLOT and g.lexical.kind == "module":
-            if self._graph_has_external_global_write(g, op.name):
-                return None
-            out: List[IRInstr] = []
-            for _, ins in g.iter_instrs():
-                tgt = getattr(ins, "target", None)
-                if not isinstance(tgt, Reg) or tgt.name != op.name:
-                    continue
-                if (
-                    isinstance(ins, Copy)
-                    and tgt.storage is StorageKind.GLOBAL_SLOT
-                    and isinstance(ins.src, Reg)
-                    and ins.src.name == op.name
-                    and ins.src.storage is not StorageKind.GLOBAL_SLOT
-                ):
-                    continue
-                out.append(ins)
-            return out
+        if op.storage is StorageKind.GLOBAL_SLOT:
+            return self._safe_global_defs_in_pure_prefix(g, op, use_instr)
         return None
 
     def _resolve_static_tuple_unpack(
-        self, op: object, seen: Optional[Set[Reg]] = None
+        self,
+        op: object,
+        seen: Optional[Set[Reg]] = None,
+        use_instr: Optional[IRInstr] = None,
     ) -> Optional[Tuple[int, Optional[Tuple[object, ...]]]]:
         """Return ``(length, const_values_or_none)`` for immutable tuple literals only."""
         if not isinstance(op, Reg):
@@ -271,18 +327,18 @@ class _AssignmentsTranslationMixin:
         if op in seen:
             return None
         seen = seen | {op}
-        defs = self._safe_defs_for_reg(op)
+        defs = self._safe_defs_for_reg(op, use_instr=use_instr)
         if not defs or len(defs) != 1:
             return None
         ins = defs[0]
         if isinstance(ins, AssignConst) and isinstance(ins.value.value, tuple):
             return len(ins.value.value), ins.value.value
         if isinstance(ins, Copy) and isinstance(ins.src, Reg):
-            return self._resolve_static_tuple_unpack(ins.src, seen)
+            return self._resolve_static_tuple_unpack(ins.src, seen, use_instr=ins)
         if isinstance(ins, Phi) and ins.incoming:
             first: Optional[Tuple[int, Optional[Tuple[object, ...]]]] = None
             for _, inc_op in ins.incoming:
-                info = self._resolve_static_tuple_unpack(inc_op, seen)
+                info = self._resolve_static_tuple_unpack(inc_op, seen, use_instr=ins)
                 if info is None:
                     return None
                 if first is None:
@@ -298,7 +354,7 @@ class _AssignmentsTranslationMixin:
                 if not is_starred:
                     total += 1
                     continue
-                sub = self._resolve_static_tuple_unpack(elt_op, seen)
+                sub = self._resolve_static_tuple_unpack(elt_op, seen, use_instr=ins)
                 if sub is None:
                     return None
                 total += sub[0]
@@ -320,7 +376,9 @@ class _AssignmentsTranslationMixin:
                 star_info.append(None)
                 total_len += 1
                 continue
-            info = self._resolve_static_tuple_unpack(elt_op) if is_ordered else None
+            info = (
+                self._resolve_static_tuple_unpack(elt_op, use_instr=instr) if is_ordered else None
+            )
             star_info.append(info)
             if info is None:
                 all_stars_resolved = False
@@ -393,7 +451,12 @@ class _AssignmentsTranslationMixin:
         self._record_class_member_var(target_var)
         return constraints
 
-    def _is_safe_dict_merge_source(self, op: object, seen: Optional[Set[Reg]] = None) -> bool:
+    def _is_safe_dict_merge_source(
+        self,
+        op: object,
+        seen: Optional[Set[Reg]] = None,
+        use_instr: Optional[IRInstr] = None,
+    ) -> bool:
         """True iff ``op`` traces solely to ``AllocDict`` with supported literal key types."""
         if not isinstance(op, Reg):
             return False
@@ -402,24 +465,25 @@ class _AssignmentsTranslationMixin:
         if op in seen:
             return True
         seen = seen | {op}
-        defs = self._safe_defs_for_reg(op)
+        defs = self._safe_defs_for_reg(op, use_instr=use_instr)
         if not defs:
             return False
         for ins in defs:
             if isinstance(ins, Copy) and isinstance(ins.src, Reg):
-                if not self._is_safe_dict_merge_source(ins.src, seen):
+                if not self._is_safe_dict_merge_source(ins.src, seen, use_instr=ins):
                     return False
                 continue
             if isinstance(ins, Phi) and ins.incoming:
                 if not all(
-                    self._is_safe_dict_merge_source(inc_op, seen) for _, inc_op in ins.incoming
+                    self._is_safe_dict_merge_source(inc_op, seen, use_instr=ins)
+                    for _, inc_op in ins.incoming
                 ):
                     return False
                 continue
             if isinstance(ins, AllocDict):
                 for ek, ev in ins.entries:
                     if ek is None:
-                        if not self._is_safe_dict_merge_source(ev, seen):
+                        if not self._is_safe_dict_merge_source(ev, seen, use_instr=ins):
                             return False
                     elif isinstance(ek, ConstOperand) and not isinstance(
                         ek.value, (str, int, float, bool)
@@ -442,7 +506,9 @@ class _AssignmentsTranslationMixin:
         self._register_local_var(target_var)
         has_dict_merge = any(k is None for k, _ in instr.entries)
         safe_dict_merge = has_dict_merge and all(
-            self._is_safe_dict_merge_source(v_op) for k_op, v_op in instr.entries if k_op is None
+            self._is_safe_dict_merge_source(v_op, use_instr=instr)
+            for k_op, v_op in instr.entries
+            if k_op is None
         )
         positions_complete = (not has_dict_merge) or safe_dict_merge
         lit_keys_list: List[str] = []

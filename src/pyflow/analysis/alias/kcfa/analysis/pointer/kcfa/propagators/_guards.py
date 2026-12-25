@@ -8,7 +8,7 @@ from typing import Any, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from ..constraints import GuardNarrowConstraint
 from ..context import AbstractContext, Scope
-from ..heap_model import attr
+from ..heap_model import attr, dynamic_attr
 from ..object import (
     AbstractObject,
     BuiltinClassObject,
@@ -100,6 +100,7 @@ class _GuardsMixin:
                             if (
                                 "__instancecheck__" in declared
                                 or "__subclasscheck__" in declared
+                                or m_ref.target in self.state._dynamic_attr_written
                                 or self.state.raw_field_points_to(
                                     m_ref.target, attr("__instancecheck__")
                                 )
@@ -114,8 +115,10 @@ class _GuardsMixin:
                 if ref.target is not None and isinstance(ref.target, ClassObject):
                     if self._is_protocol_class(ref.target):
                         return True
-                    if "__subclasshook__" in ref.target.ir.get_definitely_declared_names() or (
-                        self.state.raw_field_points_to(ref.target, attr("__subclasshook__"))
+                    if (
+                        "__subclasshook__" in ref.target.ir.get_definitely_declared_names()
+                        or ref.target in self.state._dynamic_attr_written
+                        or self.state.raw_field_points_to(ref.target, attr("__subclasshook__"))
                     ):
                         return True
                 ref_name = (
@@ -478,9 +481,10 @@ class _GuardsMixin:
             if cls_scope is None:
                 return
             hook_field = self.state.raw_field(cls_scope, cls_obj.context, cls_obj, attr(hook_name))
+            dyn_field = self.state.raw_field(cls_scope, cls_obj.context, cls_obj, dynamic_attr())
             self.state.dependencies.subscribe(
                 ("guard-narrow-hook", guard_key, cls_obj, hook_name),
-                (hook_field,),
+                (hook_field, dyn_field),
                 rescan,
                 run_initial=False,
             )
@@ -652,6 +656,7 @@ class _GuardsMixin:
                                         {"__class__", "__getattribute__"}.intersection(
                                             ref.target.ir.get_definitely_declared_names()
                                         )
+                                        or ref.target in self.state._dynamic_attr_written
                                         or self.state.raw_field_points_to(
                                             ref.target, attr("__class__")
                                         )

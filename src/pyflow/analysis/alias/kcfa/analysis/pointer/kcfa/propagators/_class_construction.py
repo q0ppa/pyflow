@@ -775,7 +775,8 @@ class _ClassConstructionMixin:
                 else None
             )
             if isinstance(ir, IRScopeGraph):
-                return {arg.arg for arg in (*ir.args.posonlyargs, *ir.args.args)[:4]}
+                pos_limit = 2 if method_name == "__prepare__" else 4
+                return {arg.arg for arg in (*ir.args.posonlyargs, *ir.args.args)[:pos_limit]}
         return set()
 
     def _install_class_variant_hooks(

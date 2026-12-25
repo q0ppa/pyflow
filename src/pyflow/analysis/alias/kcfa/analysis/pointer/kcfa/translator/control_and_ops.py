@@ -520,6 +520,8 @@ class _ControlAndOpsTranslationMixin:
         meta = cls_graph.class_meta
         if meta is None:
             return False
+        if meta.decorators:
+            return False
         if any(kw_name == "metaclass" for kw_name, _ in meta.keywords):
             return False
         if any(sub.name == "__new__" for sub in cls_graph.subscopes):
@@ -606,10 +608,11 @@ class _ControlAndOpsTranslationMixin:
             ):
                 continue
             if isinstance(ins, Copy):
-                if ins.src.name == CAUGHT_EXCEPT_SENTINEL:
-                    continue
-                if isinstance(ins.src, Reg) and self._reg_may_be_exception_class(ins.src, seen):
-                    return True
+                if isinstance(ins.src, Reg):
+                    if ins.src.name == CAUGHT_EXCEPT_SENTINEL:
+                        continue
+                    if self._reg_may_be_exception_class(ins.src, seen):
+                        return True
                 continue
             if isinstance(ins, Phi):
                 for _, op in ins.incoming:

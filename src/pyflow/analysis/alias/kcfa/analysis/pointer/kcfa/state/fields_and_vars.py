@@ -1084,14 +1084,15 @@ class _FieldsAndVarsStateMixin:
 
         def step() -> None:
             nonlocal running
+            if root_source not in dirty_set:
+                root_pts = self.get_points_to(root_source)
+                if last_pts.get(root_source) != root_pts:
+                    dirty_set.add(root_source)
+                    dirty_sources.append(root_source)
             if running:
                 return
             running = True
             try:
-                root_pts = self.get_points_to(root_source)
-                if root_source not in dirty_set and last_pts.get(root_source) != root_pts:
-                    dirty_set.add(root_source)
-                    dirty_sources.append(root_source)
                 while dirty_sources:
                     src = dirty_sources.popleft()
                     dirty_set.discard(src)

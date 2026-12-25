@@ -731,15 +731,14 @@ class ContainerProcessor(Processor):
                     entry["has_non_precise_non_view"] = True
                     break
 
-        precise = (
+        precise_non_slice = (
             entry["has_index"]
-            and not entry["has_slice"]
             and not entry["has_non_slice_non_const"]
             and not entry["has_unresolved_neg_idx"]
             and not entry["has_non_precise_non_view"]
             and not (entry["has_dict_view"] and entry["has_non_str_const_idx"])
         )
-        if precise:
+        if precise_non_slice and (not entry["has_slice"] or entry["has_int_const_idx"]):
             if not entry["emitted_elem_only"]:
                 entry["emitted_elem_only"] = True
                 solver.add_constraint(
@@ -747,7 +746,9 @@ class ContainerProcessor(Processor):
                     scope.context,
                     LoadConstraint(c.base, elem_only(), c.target),
                 )
-        elif entry["has_non_slice_non_const"] or not entry["has_slice"]:
+        elif entry["has_non_slice_non_const"] or (
+            not entry["has_slice"] or entry["has_int_const_idx"]
+        ):
             if not entry["emitted_elem"]:
                 entry["emitted_elem"] = True
                 solver.add_constraint(

@@ -244,16 +244,18 @@ class SolverQuery(ISolverQuery):
                 scope_mask[sc] = self._reasons_mask(sc_reasons)
 
         successors: Dict[Any, set] = defaultdict(set)
+        pfg_preds: Dict[Any, List[Any]] = defaultdict(list)
         for source, edges in graph.succs.items():
             origin = rep(source)
             succ_bucket = successors[origin]
             for edge in edges:
                 dst = rep(edge.target)
-                if dst != origin:
+                if dst != origin and dst not in succ_bucket:
                     succ_bucket.add(dst)
+                    pfg_preds[dst].append(origin)
 
         field_read_bases: Dict[Any, set] = defaultdict(set)
-        receivers: Dict[Any, set] = defaultdict(set)
+        direct_receivers: Dict[Any, set] = defaultdict(set)
         invokes: List[Tuple[Any, Any, Any, Tuple[Any, ...]]] = []
 
         for scope, context, constraint in state.constraint_definitions:
@@ -265,7 +267,7 @@ class SolverQuery(ISolverQuery):
                 successors[base_node].add(target_node)
                 field_read_bases[base_var].add(target_node)
                 if isinstance(constraint, AttrReadConstraint):
-                    receivers[target_var].add(base_var)
+                    direct_receivers[target_node].add(base_var)
             elif isinstance(constraint, LoadSubscrConstraint):
                 base_var = lookup_var(scope, context, constraint.base)
                 index_var = lookup_var(scope, context, constraint.index)
@@ -351,6 +353,9 @@ class SolverQuery(ISolverQuery):
         obj_mask: Dict[Any, int] = {}
         obj_queue = deque()
         obj_in_queue = set()
+        callee_gap_mask: Dict[Any, int] = {}
+        recv_queue = deque()
+        recv_in_queue = set()
         gap_obj_bits = 0
         gap_cm_bits = 0
         gap_im_bits = 0
@@ -405,9 +410,7 @@ class SolverQuery(ISolverQuery):
                         gap |= self._reasons_mask(t_reasons) & ~non_mutation_mask
                 if not gap:
                     continue
-                recv_vars = receivers.get(callee_var)
-                sources = (*arg_vars, *recv_vars) if recv_vars else arg_vars
-                for src_var in sources:
+                for src_var in arg_vars:
                     for obj in get_pts(src_var):
                         old = obj_mask.get(obj, 0)
                         new = old | gap
@@ -416,7 +419,36 @@ class SolverQuery(ISolverQuery):
                             if obj not in obj_in_queue:
                                 obj_in_queue.add(obj)
                                 obj_queue.append(obj)
+                old_callee_gap = callee_gap_mask.get(callee_node, 0)
+                new_callee_gap = old_callee_gap | gap
+                if new_callee_gap != old_callee_gap:
+                    callee_gap_mask[callee_node] = new_callee_gap
+                    if callee_node not in recv_in_queue:
+                        recv_in_queue.add(callee_node)
+                        recv_queue.append(callee_node)
             pending_invokes.clear()
+
+            while recv_queue:
+                cur_recv = recv_queue.popleft()
+                recv_in_queue.discard(cur_recv)
+                r_gap = callee_gap_mask[cur_recv]
+                for base_var in direct_receivers.get(cur_recv, ()):
+                    for obj in get_pts(base_var):
+                        old = obj_mask.get(obj, 0)
+                        new = old | r_gap
+                        if new != old:
+                            obj_mask[obj] = new
+                            if obj not in obj_in_queue:
+                                obj_in_queue.add(obj)
+                                obj_queue.append(obj)
+                for pred in pfg_preds.get(cur_recv, ()):
+                    old_pred_gap = callee_gap_mask.get(pred, 0)
+                    new_pred_gap = old_pred_gap | r_gap
+                    if new_pred_gap != old_pred_gap:
+                        callee_gap_mask[pred] = new_pred_gap
+                        if pred not in recv_in_queue:
+                            recv_in_queue.add(pred)
+                            recv_queue.append(pred)
 
             if not obj_queue:
                 break
