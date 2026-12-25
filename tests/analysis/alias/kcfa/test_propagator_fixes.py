@@ -654,26 +654,12 @@ def test_propagator_chain_unattached_error_and_plain_attrs_after_attach():
 
 
 def test_record_semantic_events_false_skips_event_allocation():
-    from pyflow.analysis.alias.kcfa.analysis.pointer.kcfa.solver.core import PointerSolver
-
-    class QuietConfig(Config):
-        record_semantic_events: bool = False
-
-    base_cfg = Config(context_policy="1-cfa", index_sensitive=True)
-    quiet_cfg = QuietConfig(**{f: getattr(base_cfg, f) for f in base_cfg.__dataclass_fields__})
     pa = PointerAnalysis(
-        "class Box:\n    def __init__(self, x):\n        self.x = x\nb = Box(1)\ny = b.x\n", k=1
+        "class Box:\n    def __init__(self, x):\n        self.x = x\nb = Box(1)\ny = b.x\n",
+        k=1,
+        record_semantic_events=False,
     )
-    orig_init = PointerSolver.__init__
-
-    def patched_init(self, state, config, *args, **kwargs):
-        return orig_init(self, state, quiet_cfg, *args, **kwargs)
-
-    PointerSolver.__init__ = patched_init
-    try:
-        res = pa.run()
-    finally:
-        PointerSolver.__init__ = orig_init
+    res = pa.run()
     assert res.complete
     assert len(res._state._semantic_events) == 0
 

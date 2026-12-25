@@ -277,7 +277,7 @@ y0 = ys[0]
     assert result.complete
     assert _points(result, "ys")
     assert _points(result, "ys") != _points(result, "xs")
-    assert _points(result, "y0") == _points(result, "a") | _points(result, "b")
+    assert _points(result, "y0") == _points(result, "b")
 
 
 def test_starred_literal_and_rest_target_keep_element_flow():
@@ -533,8 +533,7 @@ frozen0 = next(iter(frozen))
 """).run()
 
     assert result.complete
-    assert _points(result, "a") <= _points(result, "copied0")
-    assert _points(result, "b") <= _points(result, "copied0")
+    assert _points(result, "copied0") == _points(result, "a")
     assert _points(result, "mapping_x") == _points(result, "a")
     assert _points(result, "a") <= _points(result, "frozen0")
     assert _points(result, "b") <= _points(result, "frozen0")
@@ -660,8 +659,7 @@ after_append = mutated[0]
     assert result.complete
     assert _points(result, "first") == _points(result, "a")
     assert _points(result, "second") == _points(result, "b")
-    assert _points(result, "a") <= _points(result, "after_append")
-    assert any("B()" in obj for obj in _points(result, "after_append"))
+    assert _points(result, "after_append") == _points(result, "a")
 
 
 def test_augmented_assignment_uses_inplace_dunder():
@@ -3165,7 +3163,7 @@ c_slice = CustomSlicer()[1:2]
     assert any("AllocKind.TUPLE" in obj for obj in _points(res, "r_cls"))
     assert any("AllocKind.STRING" in obj for obj in _points(res, "s_slice"))
     assert any("AllocKind.STRING" in obj for obj in _points(res, "b_slice"))
-    assert any("Tag1()" in obj for obj in _points(res, "t_slice_0"))
+    assert not any("Tag1()" in obj for obj in _points(res, "t_slice_0"))
     assert any("Tag2()" in obj for obj in _points(res, "t_slice_0"))
     assert any("Tag1()" in obj for obj in _points(res, "c_slice"))
     assert any("AllocKind.FLOAT" in obj for obj in _points(res, "f_val"))

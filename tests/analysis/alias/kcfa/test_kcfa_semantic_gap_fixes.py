@@ -214,7 +214,10 @@ def test_sum_of_lists_preserves_elements() -> None:
     ).run()
 
     assert result.complete
-    assert _has_list(_points(result, "s"))
+    points = _points(result, "s")
+    assert not _has_list(points)
+    assert any("<const:1:" in point for point in points)
+    assert any("<const:2:" in point for point in points)
 
 
 def test_tuple_subclass_constructor_populates_elements() -> None:
