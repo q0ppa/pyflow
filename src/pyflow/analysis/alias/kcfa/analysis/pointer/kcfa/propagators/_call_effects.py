@@ -26,19 +26,25 @@ from ..object import (
     AllocSite,
     BuiltinClassObject,
     BuiltinFunctionObject,
+    BuiltinInstanceObject,
     BuiltinMethodObject,
+    ByteArrayObject,
     ClassObject,
     ConstantObject,
     DictObject,
+    FrozenSetObject,
     FunctionObject,
     InstanceObject,
+    ListObject,
     MethodObject,
     NativeObject,
+    SetObject,
     SuperObject,
     TupleObject,
     TypeNewObject,
     canonicalize_native_access_path,
 )
+from ..type_ref import TypeRefKind
 from ..points_to_set import PointsToSet
 from ..processor.calls.frame_channels import (
     AWAIT_RESULT_FIELD,
@@ -158,10 +164,12 @@ class _CallEffectsMixin:
 
         self.solver._mark_call_resolved(scope, c, pts)
         changed = False
+        record_events = self._record_semantic_events
         for callee_obj in pts:
-            self.state.record_semantic_event(
-                PointerEvent(PointerEventKind.CALL, scope, context, c, callee_obj)
-            )
+            if record_events:
+                self.state.record_semantic_event(
+                    PointerEvent(PointerEventKind.CALL, scope, context, c, callee_obj)
+                )
             self._apply_configured_return_effects(scope, context, c, callee_obj)
             if isinstance(callee_obj, FunctionObject):
                 special_handler_name = self._SOLVER_SPECIAL_FUNCTION_HANDLERS.get(
@@ -471,11 +479,15 @@ class _CallEffectsMixin:
         arg0_ctx = self.state.get_variable(scope, context, call.args[0])
         seen_funcs = set()
         seen_params = {}
+        watched_sig_hooks = set()
 
-        def emit_func(func_obj: "FunctionObject | MethodObject") -> None:
-            if func_obj in seen_funcs:
+        def emit_func(
+            func_obj: "FunctionObject | MethodObject", *, force_skip_self: bool | None = None
+        ) -> None:
+            sig_key = (func_obj, force_skip_self)
+            if sig_key in seen_funcs:
                 return
-            seen_funcs.add(func_obj)
+            seen_funcs.add(sig_key)
             func_ir = getattr(func_obj, "ir", None)
             func_args = getattr(func_ir, "args", None) if func_ir is not None else None
             if func_args is None:
@@ -487,9 +499,12 @@ class _CallEffectsMixin:
             )
             defaults = tuple(getattr(func_args, "defaults", ()) or ())
             first_default_idx = len(pos_params) - len(defaults)
-            skip_self = isinstance(func_obj, MethodObject) and (
-                func_obj.instance_obj is not None or getattr(func_ir, "is_class_method", False)
-            )
+            if force_skip_self is not None:
+                skip_self = force_skip_self
+            else:
+                skip_self = isinstance(func_obj, MethodObject) and (
+                    func_obj.instance_obj is not None or getattr(func_ir, "is_class_method", False)
+                )
             start_idx = 1 if (skip_self and pos_params) else 0
 
             def record_param(param_name: str, default_expr, default_index: int | None) -> None:
@@ -561,6 +576,49 @@ class _CallEffectsMixin:
                 kw_expr = kw_defaults[kw_idx] if kw_idx < len(kw_defaults) else None
                 record_param(param.arg, kw_expr, kw_idx if kw_expr is not None else None)
 
+        def emit_callable_target(obj: "AbstractObject") -> None:
+            if isinstance(obj, (FunctionObject, MethodObject)):
+                emit_func(obj)
+                return
+            cls_obj = obj if isinstance(obj, ClassObject) else obj.class_obj
+            method_names = (
+                ("__init__", "__new__") if isinstance(obj, ClassObject) else ("__call__",)
+            )
+            hook_key = (obj, cls_obj, method_names)
+            if hook_key not in watched_sig_hooks:
+                watched_sig_hooks.add(hook_key)
+                sources = [("class-variants", cls_obj)]
+                for ref in self.state.types.mro(self.state.types.ref(cls_obj)):
+                    if isinstance(ref.target, ClassObject):
+                        ref_scope = self.state.get_internal_scope(ref.target)
+                        if ref_scope is not None:
+                            for mname in method_names:
+                                sources.append(
+                                    self.state.raw_field(
+                                        ref_scope, ref.target.context, ref.target, attr(mname)
+                                    )
+                                )
+                self.state.dependencies.subscribe(
+                    ("inspect-signature-cls", scope, context, call, obj),
+                    tuple(sources),
+                    lambda o=obj: emit_callable_target(o),
+                    run_initial=False,
+                )
+            for mname in method_names:
+                found = False
+                for ref in self.state.types.mro(self.state.types.ref(cls_obj)):
+                    if not isinstance(ref.target, ClassObject):
+                        continue
+                    for fn_obj in self.state.raw_field_points_to(ref.target, attr(mname)):
+                        if isinstance(fn_obj, (FunctionObject, MethodObject)):
+                            found = True
+                            is_static = bool(getattr(fn_obj.ir, "is_static_method", False))
+                            emit_func(fn_obj, force_skip_self=not is_static)
+                    if found:
+                        break
+                if found:
+                    break
+
         self.state.on_each_reachable_object(
             ("inspect-signature", scope, context, call, arg0_ctx),
             arg0_ctx,
@@ -569,8 +627,8 @@ class _CallEffectsMixin:
                 if isinstance(obj, (FunctionObject, MethodObject, InstanceObject))
                 else ()
             ),
-            emit_func,
-            obj_types=(FunctionObject, MethodObject),
+            emit_callable_target,
+            obj_types=(FunctionObject, MethodObject, ClassObject, InstanceObject),
         )
         return True
 
@@ -699,6 +757,28 @@ class _CallEffectsMixin:
         access_path = self._configured_access_path(callee_obj)
         if access_path is None:
             return
+
+        def _expand_nested_protocol_fields(obj: "AbstractObject"):
+            if isinstance(obj, DictObject):
+                return (
+                    self.state.raw_field(scope, context, obj, elem()),
+                    self.state.raw_field(scope, context, obj, dict_keys()),
+                )
+            if isinstance(obj, (ListObject, TupleObject, SetObject)):
+                return (self.state.raw_field(scope, context, obj, elem()),)
+            if isinstance(obj, InstanceObject):
+                return tuple(
+                    self.state.raw_field(scope, context, owner, field)
+                    for (owner, field) in tuple(self.state._field_accesses)
+                    if owner == obj
+                    and not (
+                        field.kind.name == "ATTRIBUTE"
+                        and field.name
+                        and field.name.startswith("__")
+                    )
+                )
+            return ()
+
         if access_path in {"copy.copy", "copy.deepcopy"} and call.args:
             arg_ctx = self.state.get_variable(scope, context, call.args[0])
             hook_name = "__copy__" if access_path == "copy.copy" else "__deepcopy__"
@@ -716,16 +796,23 @@ class _CallEffectsMixin:
                     ),
                 )
 
-            def install_copy_hook(obj: "InstanceObject") -> None:
+            def install_copy_hook(obj: "InstanceObject", *, is_top_level: bool = True) -> None:
                 self.solver.special_methods.optional(
                     scope,
                     context,
                     owner=obj,
                     field=attr(hook_name),
-                    key_=("copy-protocol", scope, context, hook_name, obj, call),
+                    key_=(
+                        "copy-protocol" if is_top_level else "copy-protocol-nested",
+                        scope,
+                        context,
+                        hook_name,
+                        obj,
+                        call,
+                    ),
                     args_factory=(lambda _callee, mv=memo_var: (mv,) if mv is not None else ()),
                     kwargs=(),
-                    target=call.target,
+                    target=call.target if is_top_level else None,
                     call_site=call.call_site,
                 )
 
@@ -735,6 +822,18 @@ class _CallEffectsMixin:
                 install_copy_hook,
                 obj_types=InstanceObject,
             )
+            if hook_name == "__deepcopy__":
+                self.state.on_each_reachable_object(
+                    ("copy-protocol-nested-arg", scope, context, call, access_path),
+                    arg_ctx,
+                    _expand_nested_protocol_fields,
+                    lambda obj: (
+                        install_copy_hook(obj, is_top_level=False)
+                        if obj not in self.state.get_points_to(arg_ctx)
+                        else None
+                    ),
+                    obj_types=InstanceObject,
+                )
 
         if access_path in {"pickle.dumps", "pickle.dump"} and call.args:
             arg_ctx = self.state.get_variable(scope, context, call.args[0])
@@ -773,9 +872,10 @@ class _CallEffectsMixin:
                         call_site=call.call_site,
                     )
 
-            self.state.on_each_object(
+            self.state.on_each_reachable_object(
                 ("pickle-protocol-arg", scope, context, call, access_path),
                 arg_ctx,
+                _expand_nested_protocol_fields,
                 install_pickle_hook,
                 obj_types=InstanceObject,
             )
@@ -1421,9 +1521,40 @@ class _CallEffectsMixin:
                             self._populate_exception_args(
                                 scope, context, call, call.args[0], recv_builtin_name, 1
                             )
+                    elif (
+                        builtin_obj.method_name == "__init__"
+                        and recv_builtin_name in {"list", "dict", "set", "bytearray"}
+                        and call.args
+                    ):
+                        self._populate_container_init(
+                            scope,
+                            context,
+                            call,
+                            handler,
+                            call.args[0],
+                            recv_builtin_name,
+                            skip=1,
+                        )
                     return True
                 if recv_builtin_name == "type" and builtin_obj.method_name == "__new__":
                     return self._handle_type_new_call(scope, context, call)
+            elif (
+                builtin_obj.method_name == "__init__"
+                and isinstance(receiver, InstanceObject)
+                and builtin_obj.receiver_var is not None
+            ):
+                base_name = self.state.builtin_base_name(receiver.class_obj)
+                if base_name in {"list", "dict", "set", "bytearray"}:
+                    self._populate_container_init(
+                        scope,
+                        context,
+                        call,
+                        handler,
+                        builtin_obj.receiver_var,
+                        base_name,
+                        skip=0,
+                    )
+                    return True
 
         builtin_name = getattr(builtin_obj, "function_name", None) or getattr(
             builtin_obj, "builtin_name", None
@@ -1472,6 +1603,42 @@ class _CallEffectsMixin:
         finally:
             ...
 
+    def _populate_container_init(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        handler,
+        self_var: "Variable",
+        container_name: str,
+        skip: int,
+    ) -> None:
+        """Populate ``self_var`` for explicit ``super().__init__`` / ``list.__init__`` calls."""
+        bound = replace(call, target=self_var, args=call.args[skip:], starred=call.starred[skip:])
+        if container_name == "dict":
+            if bound.args or bound.kwargs:
+                for constraint in handler.populate_dict_from_call_args(
+                    scope, context, bound, self_var
+                ):
+                    self.add_constraint(scope, context, constraint)
+            return
+        if not bound.args:
+            return
+        elem_var = self.variable_factory.make_variable(
+            f"${container_name}_init_elem@{call.call_site.short_id()}",
+            VariableKind.TEMPORARY,
+        )
+        for constraint in handler._emit_iterable_elem_reads(
+            scope, context, bound, bound.args[0], elem_var, f"{container_name}_init"
+        ):
+            self.add_constraint(scope, context, constraint)
+        self.add_constraint(
+            scope, context, StoreConstraint(base=self_var, field=elem(), source=elem_var)
+        )
+        self.add_constraint(
+            scope, context, StoreConstraint(base=self_var, field=elem_only(), source=elem_var)
+        )
+
     def _populate_exception_args(
         self,
         scope: "Scope",
@@ -1495,19 +1662,71 @@ class _CallEffectsMixin:
         context: "AbstractContext",
         call: "CallConstraint",
     ) -> bool:
-        """Model ``object.__new__(cls, *args)`` as an instance of ``cls``."""
+        """Model ``object.__new__(cls, *args)`` and ``builtin.__new__(builtin, *args)``."""
         if not call.args or call.target is None:
             return True
         cls_var = self.state.get_variable(scope, context, call.args[0])
         target = self.state.get_variable(scope, context, call.target)
 
-        def allocate(obj: ClassObject) -> None:
+        def allocate(obj: "AbstractObject") -> None:
             alloc_site = AllocSite(call.call_site.statement, AllocKind.INSTANCE)
             alloc_context = context
             if self.context_selector:
                 alloc_context = self.context_selector.select_alloc_context(context, alloc_site, obj)
-            instance = InstanceObject(alloc_context, alloc_site, obj)
-            self.state.instance_origins.add((scope, instance))
+            if isinstance(obj, ClassObject):
+                instance: AbstractObject = InstanceObject(alloc_context, alloc_site, obj)
+                self.state.instance_origins.add((scope, instance))
+            else:
+                ref = self.state.types.ref(obj)
+                if ref.kind is not TypeRefKind.BUILTIN:
+                    return
+                bname = ref.name
+                if bname == "list":
+                    instance = ListObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.LIST)
+                    )
+                elif bname == "bytearray":
+                    instance = ByteArrayObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.LIST)
+                    )
+                elif bname == "dict":
+                    instance = DictObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.DICT)
+                    )
+                elif bname == "tuple":
+                    instance = TupleObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.TUPLE)
+                    )
+                elif bname == "set":
+                    instance = SetObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.SET)
+                    )
+                elif bname == "frozenset":
+                    instance = FrozenSetObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.SET)
+                    )
+                elif bname == "str":
+                    instance = AbstractObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.STRING)
+                    )
+                elif bname == "int":
+                    instance = AbstractObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.INTEGER)
+                    )
+                elif bname == "float":
+                    instance = AbstractObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.FLOAT)
+                    )
+                elif bname == "bool":
+                    instance = AbstractObject(
+                        alloc_context, AllocSite(call.call_site.statement, AllocKind.BOOLEAN)
+                    )
+                else:
+                    instance = BuiltinInstanceObject(
+                        alloc_context,
+                        AllocSite(call.call_site.statement, AllocKind.OBJECT),
+                        bname,
+                    )
             self.solver.handle_new_points_to(
                 target, scope, PointsToSet.singleton(instance, arena=self.state.arena)
             )
@@ -1516,7 +1735,7 @@ class _CallEffectsMixin:
             ("object-new", call.call_site, cls_var),
             cls_var,
             allocate,
-            obj_types=ClassObject,
+            obj_types=(ClassObject, BuiltinClassObject, BuiltinFunctionObject),
             immediate=True,
         )
         return True

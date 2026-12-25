@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional, Set, TYPE_CHECKING
 
-from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, StorageKind
+from pyflow.ir.canonical import IRScopeGraph, ImportModule, Reg, SourceSpan, StorageKind
 from pyflow.analysis.alias.kcfa.ir import IRModule
 
 from ..constraints import AllocConstraint
@@ -129,27 +129,42 @@ class _CallableAllocMixin:
                 break
         return current
 
-    @staticmethod
-    def _collect_global_slot_names(ir_func: IRScopeGraph) -> Set[str]:
-        names: Set[str] = set()
+    _DATACLASS_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+    _PRIMITIVE_TYPES = (str, int, float, bytes, bool, type(None), SourceSpan)
 
-        def _visit(val: Any) -> None:
-            if isinstance(val, Reg):
+    @classmethod
+    def _collect_global_slot_names(cls, ir_func: IRScopeGraph) -> Set[str]:
+        names: Set[str] = set()
+        stack: list[Any] = []
+        for blk in ir_func.blocks:
+            stack.extend(blk.instrs)
+            stack.append(blk.terminator)
+        fields_cache = cls._DATACLASS_FIELDS_CACHE
+        primitives = cls._PRIMITIVE_TYPES
+        while stack:
+            val = stack.pop()
+            vtype = type(val)
+            if vtype in primitives:
+                continue
+            if vtype is Reg or isinstance(val, Reg):
                 if val.storage is StorageKind.GLOBAL_SLOT and val.name:
                     names.add(val.name)
-                return
-            if isinstance(val, (tuple, list, frozenset, set)):
+                continue
+            if vtype is tuple or vtype is list or vtype is frozenset or vtype is set:
                 for item in val:
-                    _visit(item)
-                return
-            if hasattr(val, "__dataclass_fields__"):
-                for fname in val.__dataclass_fields__:
-                    _visit(getattr(val, fname))
-
-        for blk in ir_func.blocks:
-            for ins in blk.instrs:
-                _visit(ins)
-            _visit(blk.terminator)
+                    if type(item) not in primitives:
+                        stack.append(item)
+                continue
+            fnames = fields_cache.get(vtype)
+            if fnames is None:
+                dc_fields = getattr(vtype, "__dataclass_fields__", None)
+                fnames = tuple(dc_fields) if dc_fields else ()
+                fields_cache[vtype] = fnames
+            if fnames:
+                for fname in fnames:
+                    field_val = getattr(val, fname)
+                    if type(field_val) not in primitives:
+                        stack.append(field_val)
         return names
 
     def _infer_free_globals(self, ir_func: IRScopeGraph, mod_scope: Any) -> Set[str]:

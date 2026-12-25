@@ -14,18 +14,26 @@ from ..object import (
     BuiltinClassObject,
     BuiltinFunctionObject,
     BuiltinInstanceObject,
+    BuiltinMethodObject,
+    ByteArrayObject,
     ClassObject,
     ConstantObject,
+    CoroutineObject,
     DictObject,
     FrozenSetObject,
+    FunctionObject,
+    GeneratorObject,
     InstanceObject,
-    ByteArrayObject,
     ListObject,
+    MethodObject,
+    ModuleObject,
     SetObject,
     TupleObject,
 )
+from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..points_to_set import PointsToSet
 from ..type_ref import TypeRefKind
+from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +52,16 @@ class _GuardsMixin:
         return (isinstance(obj, BuiltinFunctionObject) and obj.function_name == "type") or (
             isinstance(obj, BuiltinClassObject) and obj.builtin_name == "type"
         )
+
+    def _builtin_type_name(self, obj: AbstractObject) -> Optional[str]:
+        """Resolve builtin type names stored as ``BuiltinClassObject`` or ``BuiltinFunctionObject``."""
+        if isinstance(obj, BuiltinClassObject):
+            return obj.builtin_name
+        if isinstance(obj, BuiltinFunctionObject):
+            ref = self.state.types.ref(obj)
+            if ref.kind is TypeRefKind.BUILTIN:
+                return ref.name
+        return None
 
     @staticmethod
     def _is_protocol_class(cls_obj: ClassObject) -> bool:
@@ -75,15 +93,30 @@ class _GuardsMixin:
                     if m_var.widened:
                         return True
                     for m_ref in m_var.mro:
+                        if m_ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE):
+                            return True
                         if m_ref.kind is TypeRefKind.USER and isinstance(m_ref.target, ClassObject):
                             declared = m_ref.target.ir.get_definitely_declared_names()
-                            if "__instancecheck__" in declared or "__subclasscheck__" in declared:
+                            if (
+                                "__instancecheck__" in declared
+                                or "__subclasscheck__" in declared
+                                or self.state.raw_field_points_to(
+                                    m_ref.target, attr("__instancecheck__")
+                                )
+                                or self.state.raw_field_points_to(
+                                    m_ref.target, attr("__subclasscheck__")
+                                )
+                            ):
                                 return True
             for ref in variant.mro:
+                if ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE):
+                    return True
                 if ref.target is not None and isinstance(ref.target, ClassObject):
                     if self._is_protocol_class(ref.target):
                         return True
-                    if "__subclasshook__" in ref.target.ir.get_definitely_declared_names():
+                    if "__subclasshook__" in ref.target.ir.get_definitely_declared_names() or (
+                        self.state.raw_field_points_to(ref.target, attr("__subclasshook__"))
+                    ):
                         return True
                 ref_name = (
                     ref.target.ir.get_qualname()
@@ -100,10 +133,16 @@ class _GuardsMixin:
         """Conservatively test whether ``obj`` can satisfy ``isinstance(obj, allowed_types)``."""
         if not allowed_types:
             return True
-        if not all(
-            isinstance(t, (ClassObject, BuiltinClassObject)) or self._is_type_builtin(t)
-            for t in allowed_types
-        ):
+        resolved_builtins: Set[str] = set()
+        class_objs: Set[ClassObject] = set()
+        for t in allowed_types:
+            if isinstance(t, ClassObject):
+                class_objs.add(t)
+                continue
+            bname = self._builtin_type_name(t)
+            if bname is not None:
+                resolved_builtins.add(bname)
+                continue
             return True
         if not isinstance(
             obj,
@@ -115,14 +154,20 @@ class _GuardsMixin:
                 TupleObject,
                 DictObject,
                 SetObject,
+                FunctionObject,
+                MethodObject,
+                ClassObject,
+                BuiltinFunctionObject,
+                BuiltinClassObject,
+                BuiltinMethodObject,
+                GeneratorObject,
+                CoroutineObject,
+                ModuleObject,
             ),
         ):
-            # Preserve NativeObject, AllocKind.UNKNOWN, AbstractObject, functions, etc.
+            # Preserve NativeObject, AllocKind.UNKNOWN, AbstractObject, etc.
             return True
-        builtin_names = {t.builtin_name for t in allowed_types if isinstance(t, BuiltinClassObject)}
-        if any(self._is_type_builtin(t) for t in allowed_types):
-            builtin_names.add("type")
-        class_objs = {t for t in allowed_types if isinstance(t, ClassObject)}
+        builtin_names = resolved_builtins
         if "object" in builtin_names:
             return True
         for cls_obj in class_objs:
@@ -137,15 +182,53 @@ class _GuardsMixin:
                 if variant.widened:
                     return True
                 for ref in variant.mro:
+                    if ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE):
+                        return True
                     if ref.target in class_objs:
                         return True
-                    if ref.kind.name == "BUILTIN" and ref.name in builtin_names:
+                    if ref.kind is TypeRefKind.BUILTIN and ref.name in builtin_names:
                         return True
+            return False
+
+        if isinstance(obj, ClassObject):
+            if "type" in builtin_names:
+                return True
+            variants = self.state.class_variants(obj)
+            if not variants:
+                return True
+            for variant in variants:
+                if variant.widened or variant.metaclass.is_opaque:
+                    return True
+                if variant.metaclass.kind is TypeRefKind.USER and isinstance(
+                    variant.metaclass.target, ClassObject
+                ):
+                    m_variants = self.state.class_variants(variant.metaclass.target)
+                    if not m_variants:
+                        return True
+                    for m_var in m_variants:
+                        if m_var.widened:
+                            return True
+                        for m_ref in m_var.mro:
+                            if m_ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE):
+                                return True
+                            if m_ref.target in class_objs:
+                                return True
+                            if m_ref.kind is TypeRefKind.BUILTIN and m_ref.name in builtin_names:
+                                return True
+                elif variant.metaclass.kind is TypeRefKind.BUILTIN:
+                    if variant.metaclass.name in builtin_names:
+                        return True
+                else:
+                    return True
             return False
 
         obj_builtin: Optional[str] = None
         if isinstance(obj, BuiltinInstanceObject):
             obj_builtin = obj.builtin_type
+            if obj_builtin in BUILTIN_EXCEPTION_NAMES and any(
+                b in BUILTIN_EXCEPTION_NAMES for b in builtin_names
+            ):
+                return True
         elif isinstance(obj, ConstantObject):
             obj_builtin = type(obj.value).__name__
         elif isinstance(obj, ListObject):
@@ -156,6 +239,24 @@ class _GuardsMixin:
             obj_builtin = "dict"
         elif isinstance(obj, SetObject):
             obj_builtin = "frozenset" if isinstance(obj, FrozenSetObject) else "set"
+        elif isinstance(obj, MethodObject):
+            obj_builtin = "method"
+        elif isinstance(obj, FunctionObject):
+            obj_builtin = "function"
+        elif isinstance(obj, BuiltinClassObject):
+            obj_builtin = "type"
+        elif isinstance(obj, BuiltinFunctionObject):
+            obj_builtin = (
+                "type" if self._builtin_type_name(obj) is not None else "builtin_function_or_method"
+            )
+        elif isinstance(obj, BuiltinMethodObject):
+            obj_builtin = "builtin_function_or_method"
+        elif isinstance(obj, GeneratorObject):
+            obj_builtin = "async_generator" if obj.func_obj.ir.is_async else "generator"
+        elif isinstance(obj, CoroutineObject):
+            obj_builtin = "coroutine"
+        elif isinstance(obj, ModuleObject):
+            obj_builtin = "module"
 
         if obj_builtin is None:
             return True
@@ -168,7 +269,9 @@ class _GuardsMixin:
     def _object_definitely_matches_type(self, obj: AbstractObject, t_obj: AbstractObject) -> bool:
         """Conservatively test whether ``isinstance(obj, t_obj)`` is definitely True."""
         if self._is_type_builtin(t_obj):
-            return isinstance(obj, (ClassObject, BuiltinClassObject)) or self._is_type_builtin(obj)
+            return isinstance(obj, (ClassObject, BuiltinClassObject)) or (
+                isinstance(obj, BuiltinFunctionObject) and self._builtin_type_name(obj) is not None
+            )
         if isinstance(t_obj, ClassObject):
             if self._class_has_dynamic_instancecheck(t_obj):
                 return False
@@ -180,12 +283,14 @@ class _GuardsMixin:
             for variant in variants:
                 if variant.widened or variant.metaclass.is_opaque:
                     return False
+                if any(ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE) for ref in variant.mro):
+                    return False
                 if not any(ref.target == t_obj for ref in variant.mro):
                     return False
             return True
 
-        if isinstance(t_obj, BuiltinClassObject):
-            bname = t_obj.builtin_name
+        bname = self._builtin_type_name(t_obj)
+        if bname is not None:
             if bname not in _DEFINITE_EXCLUDABLE_BUILTIN_TYPES:
                 return False
             if isinstance(obj, InstanceObject):
@@ -195,8 +300,12 @@ class _GuardsMixin:
                 for variant in variants:
                     if variant.widened or variant.metaclass.is_opaque:
                         return False
+                    if any(
+                        ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE) for ref in variant.mro
+                    ):
+                        return False
                     if not any(
-                        ref.kind.name == "BUILTIN" and ref.name == bname for ref in variant.mro
+                        ref.kind is TypeRefKind.BUILTIN and ref.name == bname for ref in variant.mro
                     ):
                         return False
                 return True
@@ -323,10 +432,16 @@ class _GuardsMixin:
             self.state.get_variable(scope, context, tv) for tv in c.excluded_type_vars
         )
         seen_forwarded: Set[AbstractObject] = set()
+        last_src_pts: Optional[PointsToSet] = None
+        last_guard_sig: Optional[Any] = None
         guard_key = ("guard-narrow", scope, context, c)
         watched_variants: Set[Any] = set()
         watched_call_fields: Set[Any] = set()
+        watched_hook_fields: Set[Tuple[ClassObject, str]] = set()
         pending_registered = False
+
+        def rescan() -> bool:
+            return forward(False, _force_rescan=True)
 
         def watch_variant(cls_obj: ClassObject) -> None:
             if cls_obj in watched_variants:
@@ -335,7 +450,7 @@ class _GuardsMixin:
             self.state.dependencies.subscribe(
                 ("guard-narrow-variant", guard_key, cls_obj),
                 (("class-variants", cls_obj),),
-                forward,
+                rescan,
                 run_initial=False,
             )
 
@@ -350,7 +465,23 @@ class _GuardsMixin:
             self.state.dependencies.subscribe(
                 ("guard-narrow-call", guard_key, cls_obj),
                 (call_field,),
-                forward,
+                rescan,
+                run_initial=False,
+            )
+
+        def watch_hook_field(cls_obj: ClassObject, hook_name: str) -> None:
+            hook_pair = (cls_obj, hook_name)
+            if hook_pair in watched_hook_fields:
+                return
+            watched_hook_fields.add(hook_pair)
+            cls_scope = self.state.get_internal_scope(cls_obj)
+            if cls_scope is None:
+                return
+            hook_field = self.state.raw_field(cls_scope, cls_obj.context, cls_obj, attr(hook_name))
+            self.state.dependencies.subscribe(
+                ("guard-narrow-hook", guard_key, cls_obj, hook_name),
+                (hook_field,),
+                rescan,
                 run_initial=False,
             )
 
@@ -368,14 +499,24 @@ class _GuardsMixin:
                     )
                 return False
             for tv in t_variants:
+                for ref in tv.mro:
+                    if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
+                        watch_hook_field(ref.target, "__subclasshook__")
                 if tv.metaclass.kind is TypeRefKind.USER and isinstance(
                     tv.metaclass.target, ClassObject
                 ):
                     watch_variant(tv.metaclass.target)
+                    for m_var in self.state.class_variants(tv.metaclass.target):
+                        for m_ref in m_var.mro:
+                            if m_ref.kind is TypeRefKind.USER and isinstance(
+                                m_ref.target, ClassObject
+                            ):
+                                watch_hook_field(m_ref.target, "__instancecheck__")
+                                watch_hook_field(m_ref.target, "__subclasscheck__")
             return True
 
-        def forward(allow_unready: bool = False) -> bool:
-            nonlocal pending_registered
+        def forward(allow_unready: bool = False, *, _force_rescan: bool = False) -> bool:
+            nonlocal pending_registered, last_src_pts, last_guard_sig
             src_pts = self.state.get_points_to(src)
             if not src_pts:
                 return False
@@ -416,8 +557,23 @@ class _GuardsMixin:
                     if not _watch_class_variants(t_obj, allow_unready):
                         return False
 
+            guard_sig = (allowed_tuple, excl_tuple, allow_unready)
+            if (
+                not _force_rescan
+                and last_src_pts is not None
+                and guard_sig == last_guard_sig
+                and src_pts.arena is last_src_pts.arena
+            ):
+                candidates = src_pts - last_src_pts
+                if not candidates:
+                    return False
+            else:
+                candidates = src_pts
+            last_src_pts = src_pts
+            last_guard_sig = guard_sig
+
             batch: List[AbstractObject] = []
-            for obj in src_pts:
+            for obj in candidates:
                 if obj in seen_forwarded:
                     continue
                 if c.exclude_none and isinstance(obj, ConstantObject) and obj.value is None:
@@ -443,28 +599,70 @@ class _GuardsMixin:
                                         ref.target, ClassObject
                                     ):
                                         watch_call_field(ref.target)
+                elif isinstance(obj, ClassObject) and (allowed_tuple or excl_tuple):
+                    watch_variant(obj)
+                    for ov in self.state.class_variants(obj):
+                        if ov.metaclass.kind is TypeRefKind.USER and isinstance(
+                            ov.metaclass.target, ClassObject
+                        ):
+                            watch_variant(ov.metaclass.target)
                 rejected = (
                     (c.require_callable and not self._is_callable_object(obj))
                     or (allowed_tuple and not self._object_matches_guard_types(obj, allowed_tuple))
                     or (excl_tuple and self._object_excluded_by_guard_types(obj, excl_tuple))
                 )
                 if rejected:
-                    if not isinstance(obj, InstanceObject):
-                        continue
-                    # The allocation type alone cannot disprove a branch if
-                    # the instance has changed class or reports a proxy type.
-                    assigned = self.state.raw_field(scope, context, obj, attr("__class__"))
-                    self.state.dependencies.subscribe(
-                        ("guard-reassigned-class", guard_key, obj), (assigned,), forward
-                    )
-                    if not self.state.get_points_to(assigned) and not any(
-                        isinstance(ref.target, ClassObject)
-                        and {"__class__", "__getattribute__"}.intersection(
-                            ref.target.ir.get_definitely_declared_names()
+                    if isinstance(obj, ModuleObject):
+                        mod_scope = self.state.get_internal_scope(obj)
+                        if mod_scope is None:
+                            continue
+                        assigned = self.state.get_variable(
+                            mod_scope,
+                            mod_scope.context,
+                            Variable("__class__", VariableKind.GLOBAL),
                         )
-                        for variant in self.state.class_variants(obj.class_obj)
-                        for ref in variant.mro
-                    ):
+                        self.state.dependencies.subscribe(
+                            ("guard-reassigned-class", guard_key, obj),
+                            (assigned,),
+                            rescan,
+                            run_initial=False,
+                        )
+                        if not self.state.get_points_to(assigned):
+                            continue
+                    elif isinstance(obj, InstanceObject):
+                        # The allocation type alone cannot disprove a branch if
+                        # the instance has changed class, inherits an opaque
+                        # base, or overrides ``__class__``/``__getattribute__``.
+                        assigned = self.state.raw_field(scope, context, obj, attr("__class__"))
+                        self.state.dependencies.subscribe(
+                            ("guard-reassigned-class", guard_key, obj),
+                            (assigned,),
+                            rescan,
+                            run_initial=False,
+                        )
+                        dynamic_proxy = False
+                        for variant in self.state.class_variants(obj.class_obj):
+                            for ref in variant.mro:
+                                if ref.kind in (TypeRefKind.OPAQUE, TypeRefKind.NATIVE):
+                                    dynamic_proxy = True
+                                elif isinstance(ref.target, ClassObject):
+                                    watch_hook_field(ref.target, "__class__")
+                                    watch_hook_field(ref.target, "__getattribute__")
+                                    if (
+                                        {"__class__", "__getattribute__"}.intersection(
+                                            ref.target.ir.get_definitely_declared_names()
+                                        )
+                                        or self.state.raw_field_points_to(
+                                            ref.target, attr("__class__")
+                                        )
+                                        or self.state.raw_field_points_to(
+                                            ref.target, attr("__getattribute__")
+                                        )
+                                    ):
+                                        dynamic_proxy = True
+                        if not self.state.get_points_to(assigned) and not dynamic_proxy:
+                            continue
+                    else:
                         continue
                 seen_forwarded.add(obj)
                 batch.append(obj)

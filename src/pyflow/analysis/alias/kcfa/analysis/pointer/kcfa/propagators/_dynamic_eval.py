@@ -184,20 +184,40 @@ class _DynamicEvalMixin:
                             )
 
                             def sync_tuple_elems(
-                                ctxs=elem_ctxs, d_cls: ClassObject = target_cls
+                                ctxs=elem_ctxs,
+                                d_cls: ClassObject = target_cls,
+                                b_obj=bases_obj,
+                                allow_partial: bool = False,
                             ) -> None:
                                 pos_options = []
+                                has_empty = False
                                 for e_ctx in ctxs:
+                                    e_pts = self.state.get_points_to(e_ctx)
+                                    if e_pts.is_empty():
+                                        has_empty = True
+                                        continue
                                     opts = tuple(
                                         ref
-                                        for ref in (
-                                            _base_ref(o) for o in self.state.get_points_to(e_ctx)
-                                        )
+                                        for ref in (_base_ref(o) for o in e_pts)
                                         if ref is not None
                                     )
                                     if not opts:
-                                        return
+                                        continue
                                     pos_options.append(opts)
+                                if has_empty and not allow_partial:
+                                    self.schedule_fallback(
+                                        ("dyn-type-tuple-partial", d_cls, b_obj),
+                                        lambda: (
+                                            sync_tuple_elems(ctxs, d_cls, b_obj, allow_partial=True)
+                                            or False
+                                        ),
+                                        stratum=1,
+                                    )
+                                    return
+                                if not pos_options:
+                                    if allow_partial:
+                                        self.state.record_effective_base_sequence(d_cls, 0, ())
+                                    return
                                 combo = 1
                                 for opts in pos_options:
                                     combo *= len(opts)
@@ -247,30 +267,58 @@ class _DynamicEvalMixin:
 
             def on_namespace(ns_obj: AbstractObject, target_cls: ClassObject = dyn_cls) -> None:
                 dict_keys_ctx = self.state.raw_field(scope, context, ns_obj, dict_keys())
+                elem_only_ctx = self.state.raw_field(scope, context, ns_obj, elem_only())
+                elem_ctx = self.state.raw_field(scope, context, ns_obj, elem())
+                dyn_connected = False
+                elem_connected = False
 
-                def on_ns_key(
-                    k_obj: ConstantObject,
+                def sync_ns_keys(
                     n_obj: AbstractObject = ns_obj,
                     d_cls: ClassObject = target_cls,
+                    keys_ctx=dict_keys_ctx,
+                    eo_ctx=elem_only_ctx,
+                    e_ctx=elem_ctx,
                 ) -> None:
-                    if not isinstance(k_obj.value, str):
-                        return
-                    attr_name = k_obj.value
-                    ns_key_field = self.state.raw_field(scope, context, n_obj, key(attr_name))
-                    cls_attr_field = self.state.raw_field(
-                        d_cls.container_scope,
-                        d_cls.container_scope.context,
-                        d_cls,
-                        attr(attr_name),
-                    )
-                    self.state._add_var_points_flow(ns_key_field, cls_attr_field)
-                    self.state.mark_field_presence(d_cls, attr(attr_name), must_exist=False)
+                    nonlocal dyn_connected, elem_connected
+                    has_non_const_key = False
+                    for k_obj in self.state.get_points_to(keys_ctx):
+                        if not isinstance(k_obj, ConstantObject) or not isinstance(
+                            k_obj.value, str
+                        ):
+                            has_non_const_key = True
+                            continue
+                        attr_name = k_obj.value
+                        ns_key_field = self.state.raw_field(scope, context, n_obj, key(attr_name))
+                        cls_attr_field = self.state.raw_field(
+                            d_cls.container_scope,
+                            d_cls.container_scope.context,
+                            d_cls,
+                            attr(attr_name),
+                        )
+                        self.state._add_var_points_flow(ns_key_field, cls_attr_field)
+                        self.state.mark_field_presence(d_cls, attr(attr_name), must_exist=False)
+                    if not dyn_connected and not self.state.get_points_to(eo_ctx).is_empty():
+                        dyn_connected = True
+                        dyn_field = self.state.activate_dynamic_attr_writer(
+                            d_cls.container_scope,
+                            d_cls.container_scope.context,
+                            d_cls,
+                        )
+                        self.state._add_var_points_flow(eo_ctx, dyn_field)
+                    if has_non_const_key and not elem_connected:
+                        elem_connected = True
+                        dyn_field = self.state.activate_dynamic_attr_writer(
+                            d_cls.container_scope,
+                            d_cls.container_scope.context,
+                            d_cls,
+                        )
+                        self.state._add_var_points_flow(e_ctx, dyn_field)
 
-                self.state.on_each_object(
+                self.state.dependencies.subscribe(
                     ("dyn-type-ns", target_cls, ns_obj),
-                    dict_keys_ctx,
-                    on_ns_key,
-                    obj_types=ConstantObject,
+                    (dict_keys_ctx, elem_only_ctx),
+                    sync_ns_keys,
+                    run_initial=True,
                 )
 
             self.state.on_each_object(
@@ -383,14 +431,27 @@ class _DynamicEvalMixin:
                 if call.target is not None
                 else None
             )
+            ns_var = call.args[-1] if len(call.args) >= 3 else call.args[1]
+            globals_ns_var = call.args[1]
+            incomplete_vars = tuple(
+                v
+                for v in (
+                    target,
+                    self.state.get_variable(scope, context, ns_var),
+                    (
+                        self.state.get_variable(scope, context, globals_ns_var)
+                        if globals_ns_var is not ns_var
+                        else None
+                    ),
+                )
+                if v is not None
+            )
             self.mark_semantic_incomplete(
-                variables=(target,) if target is not None else (),
+                variables=incomplete_vars,
                 scopes=(scope,),
                 kind="dynamic_code_namespace",
                 message=f"{builtin_name} namespace argument is not modeled",
             )
-            ns_var = call.args[-1] if len(call.args) >= 3 else call.args[1]
-            globals_ns_var = call.args[1]
 
             def propagate_ns_code() -> None:
                 for code_obj in self.state.get_points_to(source_ctx):

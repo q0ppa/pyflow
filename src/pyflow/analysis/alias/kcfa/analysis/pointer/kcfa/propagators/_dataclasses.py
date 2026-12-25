@@ -26,6 +26,7 @@ from ..object import (
     BuiltinClassObject,
     BuiltinFunctionObject,
     BuiltinMethodObject,
+    ByteArrayObject,
     ClassObject,
     ConstantObject,
     DictObject,
@@ -113,9 +114,177 @@ class _DataclassesMixin:
             )
 
         source_ctx = self.state.get_variable(scope, context, call.args[0])
-        converted_nested: Dict[Tuple[bool, InstanceObject], AbstractObject] = {}
+        converted_nested: Dict[Tuple[bool, AbstractObject], AbstractObject] = {}
         populated_pairs: Set[Tuple[AbstractObject, InstanceObject]] = set()
         factory_emitted: Set[Tuple[InstanceObject, str]] = set()
+        wired_containers: Set[Tuple[AbstractObject, AbstractObject]] = set()
+
+        def _convert_container_value(sub_obj: AbstractObject) -> Optional[AbstractObject]:
+            if isinstance(sub_obj, InstanceObject) and self._is_dataclass_class(sub_obj.class_obj):
+                n_key = (as_dict, sub_obj)
+                nested_container = converted_nested.get(n_key)
+                if nested_container is None:
+                    nested_container = (DictObject if as_dict else TupleObject)(
+                        context,
+                        AllocSite(
+                            f"<dataclass-conv:{call.call_site.short_id()}:{stable_token(sub_obj)}>",
+                            alloc_kind,
+                        ),
+                    )
+                    converted_nested[n_key] = nested_container
+                    self.state._precise_container_objects.add(nested_container)
+                populate_instance(nested_container, sub_obj)
+                return nested_container
+            if isinstance(sub_obj, (ListObject, TupleObject, SetObject, DictObject)):
+                n_key = (as_dict, sub_obj)
+                nested_container = converted_nested.get(n_key)
+                if nested_container is None:
+                    if isinstance(sub_obj, ByteArrayObject):
+                        c_cls, c_kind = ByteArrayObject, AllocKind.LIST
+                    elif isinstance(sub_obj, ListObject):
+                        c_cls, c_kind = ListObject, AllocKind.LIST
+                    elif isinstance(sub_obj, TupleObject):
+                        c_cls, c_kind = TupleObject, AllocKind.TUPLE
+                    elif isinstance(sub_obj, FrozenSetObject):
+                        c_cls, c_kind = FrozenSetObject, AllocKind.SET
+                    elif isinstance(sub_obj, SetObject):
+                        c_cls, c_kind = SetObject, AllocKind.SET
+                    else:
+                        c_cls, c_kind = DictObject, AllocKind.DICT
+                    nested_container = c_cls(
+                        context,
+                        AllocSite(
+                            f"<dataclass-conv-c:{call.call_site.short_id()}:{stable_token(sub_obj)}>",
+                            c_kind,
+                        ),
+                    )
+                    converted_nested[n_key] = nested_container
+                    if sub_obj in self.state._precise_container_objects:
+                        self.state._precise_container_objects.add(nested_container)
+                pair = (sub_obj, nested_container)
+                if pair not in wired_containers:
+                    wired_containers.add(pair)
+                    dst_elem = self.state.raw_field(scope, context, nested_container, elem())
+                    src_elem = self.state.raw_field(scope, context, sub_obj, elem())
+                    self.state._add_var_points_flow(src_elem, dst_elem)
+                    src_eo = self.state.raw_field(scope, context, sub_obj, elem_only())
+                    dst_eo = self.state.raw_field(scope, context, nested_container, elem_only())
+                    self.state._add_var_points_flow(src_eo, dst_eo)
+
+                    def _sync_elem(se=src_elem, de=dst_elem, seo=src_eo, deo=dst_eo) -> None:
+                        for item in self.state.get_points_to(se):
+                            conv_item = _convert_container_value(item)
+                            if conv_item is not None:
+                                self.solver.handle_new_points_to(
+                                    de,
+                                    scope,
+                                    PointsToSet.singleton(conv_item, arena=self.state.arena),
+                                )
+                        for item in self.state.get_points_to(seo):
+                            conv_item = _convert_container_value(item)
+                            if conv_item is not None:
+                                self.solver.handle_new_points_to(
+                                    deo,
+                                    scope,
+                                    PointsToSet.singleton(conv_item, arena=self.state.arena),
+                                )
+
+                    watch_srcs = [src_elem, src_eo]
+                    if isinstance(sub_obj, DictObject):
+                        src_keys = self.state.raw_field(scope, context, sub_obj, dict_keys())
+                        dst_keys = self.state.raw_field(
+                            scope, context, nested_container, dict_keys()
+                        )
+                        self.state._add_var_points_flow(src_keys, dst_keys)
+                        watch_srcs.append(src_keys)
+                        wired_dict_keys: Set[Any] = set()
+
+                        def _sync_dict(
+                            s_obj=sub_obj,
+                            d_obj=nested_container,
+                            sk=src_keys,
+                            wk=wired_dict_keys,
+                        ) -> None:
+                            _sync_elem()
+                            for k_obj in self.state.get_points_to(sk):
+                                if not isinstance(k_obj, ConstantObject):
+                                    continue
+                                if k_obj.value in wk:
+                                    continue
+                                wk.add(k_obj.value)
+                                sv = self.state.raw_field(scope, context, s_obj, key(k_obj.value))
+                                dv = self.state.raw_field(scope, context, d_obj, key(k_obj.value))
+                                self.state._add_var_points_flow(sv, dv)
+                                self.state.dependencies.subscribe(
+                                    ("dataclass-conv-dkey", call, s_obj, d_obj, k_obj.value),
+                                    (sv,),
+                                    lambda sv_=sv, dv_=dv: _sync_key_field(sv_, dv_),
+                                    run_initial=True,
+                                )
+
+                        def _sync_key_field(sv_ctx, dv_ctx) -> None:
+                            for item in self.state.get_points_to(sv_ctx):
+                                conv_item = _convert_container_value(item)
+                                if conv_item is not None:
+                                    self.solver.handle_new_points_to(
+                                        dv_ctx,
+                                        scope,
+                                        PointsToSet.singleton(conv_item, arena=self.state.arena),
+                                    )
+
+                        self.state.dependencies.subscribe(
+                            ("dataclass-conv-container", call, sub_obj, nested_container),
+                            tuple(watch_srcs),
+                            _sync_dict,
+                            run_initial=True,
+                        )
+                    else:
+                        if isinstance(sub_obj, (ListObject, TupleObject)):
+                            idx_count = getattr(sub_obj.alloc_site, "literal_length", None)
+                            if idx_count is None:
+                                idx_fields = [
+                                    f
+                                    for (o, f) in tuple(self.state._field_accesses)
+                                    if o == sub_obj and f.kind.name == "KEY"
+                                ]
+                            else:
+                                idx_fields = [key(i) for i in range(idx_count)]
+                            for idx_f in idx_fields:
+                                sv = self.state.raw_field(scope, context, sub_obj, idx_f)
+                                dv = self.state.raw_field(scope, context, nested_container, idx_f)
+                                self.state._add_var_points_flow(sv, dv)
+                                watch_srcs.append(sv)
+                                self.state.dependencies.subscribe(
+                                    (
+                                        "dataclass-conv-seqidx",
+                                        call,
+                                        sub_obj,
+                                        nested_container,
+                                        idx_f,
+                                    ),
+                                    (sv,),
+                                    lambda sv_=sv, dv_=dv: (
+                                        [
+                                            self.solver.handle_new_points_to(
+                                                dv_,
+                                                scope,
+                                                PointsToSet.singleton(ci, arena=self.state.arena),
+                                            )
+                                            for item in self.state.get_points_to(sv_)
+                                            if (ci := _convert_container_value(item)) is not None
+                                        ]
+                                        and None
+                                    ),
+                                    run_initial=True,
+                                )
+                        self.state.dependencies.subscribe(
+                            ("dataclass-conv-container", call, sub_obj, nested_container),
+                            tuple(watch_srcs),
+                            _sync_elem,
+                            run_initial=True,
+                        )
+                return nested_container
+            return None
 
         def populate_instance(target_container: AbstractObject, instance: InstanceObject) -> None:
             pair = (target_container, instance)
@@ -141,26 +310,12 @@ class _DataclassesMixin:
 
                 def convert_nested(sf=source_field, tf=target_field, ef=elem_field) -> None:
                     for sub_obj in self.state.get_points_to(sf):
-                        if not isinstance(sub_obj, InstanceObject) or not self._is_dataclass_class(
-                            sub_obj.class_obj
-                        ):
-                            continue
-                        n_key = (as_dict, sub_obj)
-                        nested_container = converted_nested.get(n_key)
+                        nested_container = _convert_container_value(sub_obj)
                         if nested_container is None:
-                            nested_container = (DictObject if as_dict else TupleObject)(
-                                context,
-                                AllocSite(
-                                    f"<dataclass-conv:{call.call_site.short_id()}:{stable_token(sub_obj)}>",
-                                    alloc_kind,
-                                ),
-                            )
-                            converted_nested[n_key] = nested_container
-                            self.state._precise_container_objects.add(nested_container)
+                            continue
                         pts_nested = PointsToSet.singleton(nested_container, arena=self.state.arena)
                         self.solver.handle_new_points_to(tf, scope, pts_nested)
                         self.solver.handle_new_points_to(ef, scope, pts_nested)
-                        populate_instance(nested_container, sub_obj)
 
                 self.state.dependencies.subscribe(
                     (
@@ -562,6 +717,89 @@ class _DataclassesMixin:
         )
         return None
 
+    def _resolve_dataclass_symbol_ctxs(
+        self,
+        default_owner: ClassObject,
+        class_scope: Optional[Scope],
+        symbol_name: str,
+    ) -> list:
+        """Resolve a dataclass default/default_factory name in LEGB order."""
+        state = self.state
+        owner_scope = class_scope or default_owner.container_scope
+        if symbol_name.startswith("$"):
+            return [
+                state.get_variable(
+                    owner_scope,
+                    owner_scope.context,
+                    Variable(symbol_name, VariableKind.TEMPORARY),
+                )
+            ]
+        ctxs: list = []
+        if class_scope is not None:
+            class_local = state.get_variable(
+                class_scope,
+                class_scope.context,
+                Variable(symbol_name, VariableKind.LOCAL),
+            )
+            ctxs.append(class_local)
+        cur = default_owner.container_scope
+        visited: Set[Any] = set()
+        found_enclosing = False
+        while cur is not None and cur not in visited:
+            visited.add(cur)
+            cur_ir = getattr(cur, "stmt", None)
+            if isinstance(cur_ir, IRScopeGraph) and cur_ir.lexical.kind == "function":
+                if symbol_name in cur_ir.get_global_vars():
+                    break
+                binders = (
+                    cur_ir.get_locals()
+                    | cur_ir.get_arg_names()
+                    | cur_ir.get_cell_vars()
+                    | cur_ir.get_free_vars()
+                )
+                if symbol_name in binders:
+                    for kind in (
+                        VariableKind.CELL,
+                        VariableKind.LOCAL,
+                        VariableKind.PARAMETER,
+                        VariableKind.NONLOCAL,
+                    ):
+                        direct = state._get_variable_direct(cur, cur.context, symbol_name, kind)
+                        if direct is not None and direct not in ctxs:
+                            ctxs.append(direct)
+                    if symbol_name in (
+                        cur_ir.get_locals() | cur_ir.get_arg_names() | cur_ir.get_cell_vars()
+                    ):
+                        primary_kind = (
+                            VariableKind.CELL
+                            if symbol_name in cur_ir.get_cell_vars()
+                            else (
+                                VariableKind.PARAMETER
+                                if symbol_name in cur_ir.get_arg_names()
+                                else VariableKind.LOCAL
+                            )
+                        )
+                        primary = state.get_variable(
+                            cur, cur.context, Variable(symbol_name, primary_kind)
+                        )
+                        if primary not in ctxs:
+                            ctxs.append(primary)
+                        found_enclosing = True
+                        break
+            parent = getattr(cur, "parent", None)
+            if parent is cur:
+                break
+            cur = parent
+        if not found_enclosing:
+            global_ctx = state.get_variable(
+                owner_scope,
+                owner_scope.context,
+                Variable(symbol_name, VariableKind.GLOBAL),
+            )
+            if global_ctx not in ctxs:
+                ctxs.append(global_ctx)
+        return ctxs
+
     def _dataclass_state_defaults(
         self,
         class_obj: ClassObject,
@@ -697,26 +935,10 @@ class _DataclassesMixin:
 
         defaults = []
         if is_field_call:
-            owner_scope = class_scope or default_owner.container_scope
             if factory_name:
-                factory_var_kind = (
-                    VariableKind.TEMPORARY if factory_name.startswith("$") else VariableKind.GLOBAL
+                factory_ctxs = self._resolve_dataclass_symbol_ctxs(
+                    default_owner, class_scope, factory_name
                 )
-                factory_ctxs = [
-                    state.get_variable(
-                        owner_scope,
-                        owner_scope.context,
-                        Variable(factory_name, factory_var_kind),
-                    )
-                ]
-                if class_scope is not None:
-                    local_ctx = state.get_variable(
-                        class_scope,
-                        class_scope.context,
-                        Variable(factory_name, VariableKind.LOCAL),
-                    )
-                    if local_ctx not in factory_ctxs:
-                        factory_ctxs.append(local_ctx)
                 if on_field_change is not None:
                     state.dependencies.subscribe(
                         ("dataclass-factory-var", class_obj, name, instance_obj),
@@ -726,22 +948,31 @@ class _DataclassesMixin:
                     )
                 direct_factories = []
                 for f_ctx in factory_ctxs:
-                    direct_factories.extend(state.get_points_to(f_ctx))
+                    pts = state.get_points_to(f_ctx)
+                    if not pts.is_empty():
+                        direct_factories.extend(pts)
+                        break
                 if direct_factories:
                     _invoke_or_collect_factories(dict.fromkeys(direct_factories))
                 if not defaults:
                     return None
                 return PointsToSet.from_objects(defaults, arena=state.arena)
             if default_name:
-                default_var = Variable(
-                    default_name,
-                    VariableKind.TEMPORARY if default_name.startswith("$") else VariableKind.GLOBAL,
+                default_ctxs = self._resolve_dataclass_symbol_ctxs(
+                    default_owner, class_scope, default_name
                 )
-                default_ctx = state.get_variable(owner_scope, owner_scope.context, default_var)
-                direct_defaults = state.get_points_to(default_ctx)
-                if direct_defaults.is_empty():
-                    return self._dataclass_const_default_points(class_obj, spec, instance_ctx)
-                return direct_defaults
+                if on_field_change is not None:
+                    state.dependencies.subscribe(
+                        ("dataclass-default-var", class_obj, name, instance_obj),
+                        tuple(default_ctxs),
+                        on_field_change,
+                        run_initial=False,
+                    )
+                for d_ctx in default_ctxs:
+                    pts = state.get_points_to(d_ctx)
+                    if not pts.is_empty():
+                        return pts
+                return self._dataclass_const_default_points(class_obj, spec, instance_ctx)
             const_pts = self._dataclass_const_default_points(class_obj, spec, instance_ctx)
             if const_pts is not None:
                 return const_pts
@@ -750,13 +981,13 @@ class _DataclassesMixin:
 
         candidate_values = []
         if default_name:
-            owner_scope = class_scope or default_owner.container_scope
-            default_var = Variable(
-                default_name,
-                VariableKind.TEMPORARY if default_name.startswith("$") else VariableKind.GLOBAL,
-            )
-            default_ctx = state.get_variable(owner_scope, owner_scope.context, default_var)
-            candidate_values.extend(state.get_points_to(default_ctx))
+            for d_ctx in self._resolve_dataclass_symbol_ctxs(
+                default_owner, class_scope, default_name
+            ):
+                pts = state.get_points_to(d_ctx)
+                if not pts.is_empty():
+                    candidate_values.extend(pts)
+                    break
         if class_scope is not None:
             class_field = state.raw_field(
                 class_scope, default_owner.context, default_owner, attr(name)
@@ -848,13 +1079,31 @@ class _DataclassesMixin:
         def schedule() -> None:
             for post_field in post_fields:
                 for method in self.state.get_points_to(post_field):
-                    if not isinstance(method, MethodObject):
+                    if not isinstance(method, FunctionObject):
                         continue
                     key = ("dataclass-post-init", instance_obj, method)
                     if key in self._scheduled_optional_calls:
                         continue
                     self._scheduled_optional_calls.add(key)
-                    bound = method.deliver_into(instance_obj)
+                    if isinstance(method, MethodObject):
+                        bound = method.deliver_into(instance_obj)
+                        call_args = tuple(initvar_vars)
+                    else:
+                        bound = method
+                        self_var = Variable(
+                            name=(
+                                f"$dataclass_post_init_self@{stable_token(class_obj)}"
+                                f"@{stable_token(instance_obj)}@{stable_token(method)}"
+                            ),
+                            kind=VariableKind.TEMPORARY,
+                        )
+                        self_ctx = self.state.get_variable(instance_scope, instance_ctx, self_var)
+                        self.solver.handle_new_points_to(
+                            self_ctx,
+                            instance_scope,
+                            PointsToSet.singleton(instance_obj, arena=self.state.arena),
+                        )
+                        call_args = (self_var, *initvar_vars)
                     callee = Variable(
                         name=(
                             f"$dataclass_post_init@{stable_token(class_obj)}"
@@ -873,7 +1122,7 @@ class _DataclassesMixin:
                         instance_ctx,
                         CallConstraint(
                             callee=callee,
-                            args=tuple(initvar_vars),
+                            args=call_args,
                             kwargs=(),
                             target=None,
                             call_site=CallSite(
@@ -992,23 +1241,18 @@ class _DataclassesMixin:
             default_owner = spec.get("owner", class_obj)
             class_scope = self.state.get_internal_scope(default_owner)
             source_cells = []
+            if spec.get("factory_name"):
+                for f_ctx in self._resolve_dataclass_symbol_ctxs(
+                    default_owner, class_scope, spec["factory_name"]
+                ):
+                    if f_ctx not in source_cells:
+                        source_cells.append(f_ctx)
             if spec.get("default_name"):
-                default_name = spec["default_name"]
-                source_scope = class_scope or default_owner.container_scope
-                source_cells.append(
-                    self.state.get_variable(
-                        source_scope,
-                        source_scope.context,
-                        Variable(
-                            default_name,
-                            (
-                                VariableKind.TEMPORARY
-                                if default_name.startswith("$")
-                                else VariableKind.GLOBAL
-                            ),
-                        ),
-                    )
-                )
+                for d_ctx in self._resolve_dataclass_symbol_ctxs(
+                    default_owner, class_scope, spec["default_name"]
+                ):
+                    if d_ctx not in source_cells:
+                        source_cells.append(d_ctx)
             if class_scope is not None:
                 source_cells.append(
                     self.state.raw_field(

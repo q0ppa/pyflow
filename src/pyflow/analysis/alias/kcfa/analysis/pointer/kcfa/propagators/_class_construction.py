@@ -24,7 +24,7 @@ from ..constraints import (
     StoreConstraint,
 )
 from ..context import AbstractContext, CallSite, Ctx, Scope
-from ..heap_model import attr, dict_keys, elem, key
+from ..heap_model import attr, dict_keys, elem, elem_only, key
 from ..object import (
     AbstractObject,
     AllocKind,
@@ -176,8 +176,13 @@ class _ClassConstructionMixin:
 
         return obj
 
-    def _is_enum_class(self, class_obj: ClassObject) -> bool:
-        """Whether ``class_obj`` directly inherits from an enum base."""
+    def _is_enum_class(self, class_obj: ClassObject, _seen=None) -> bool:
+        """Whether ``class_obj`` directly or indirectly inherits from an enum base."""
+        if _seen is None:
+            _seen = set()
+        if class_obj in _seen:
+            return False
+        _seen.add(class_obj)
         stmt = class_obj.alloc_site.stmt
         enum_bases = {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"}
         if isinstance(stmt, IRScopeGraph) and stmt.class_meta is not None:
@@ -209,7 +214,13 @@ class _ClassConstructionMixin:
             for base_obj in self.state.get_points_to(base_ctx):
                 if isinstance(base_obj, ClassObject):
                     name = base_obj.ir.get_qualname().rsplit(".", 1)[-1]
-                    if name in enum_bases:
+                    if name in enum_bases or self._is_enum_class(base_obj, _seen):
+                        return True
+        for variant in self.state.class_variants(class_obj):
+            for ref in variant.mro[1:]:
+                if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
+                    name = ref.target.ir.get_qualname().rsplit(".", 1)[-1]
+                    if name in enum_bases or self._is_enum_class(ref.target, _seen):
                         return True
         return False
 
@@ -242,7 +253,7 @@ class _ClassConstructionMixin:
         sources = tuple(
             self.state.get_variable(container, container.context, base_var)
             for base_var in class_obj.base_variables
-        )
+        ) + (("class-variants", class_obj),)
         self.state.dependencies.subscribe(
             ("enum-class-bases", class_obj),
             sources,
@@ -299,21 +310,35 @@ class _ClassConstructionMixin:
             entries = []
             for spec in meta.fields:
                 if (
-                    spec.has_annotation
+                    spec.is_classvar
                     or spec.name.startswith("_")
                     or spec.name.startswith("$")
                     or spec.name.startswith("__pyflow_comp_")
                 ):
                     continue
+                if spec.has_annotation and not (
+                    spec.has_default
+                    or spec.has_default_const
+                    or spec.name in copies_canon
+                    or spec.name in const_by_name
+                    or spec.alias_of is not None
+                ):
+                    continue
                 alias_target = spec.alias_of
                 if alias_target is None and copies_canon.get(spec.name) in {e[0] for e in entries}:
                     alias_target = copies_canon[spec.name]
+                has_const_val = spec.name in const_by_name or spec.has_default_const
+                const_val = (
+                    const_by_name[spec.name]
+                    if spec.name in const_by_name
+                    else spec.default_const_value
+                )
                 entries.append(
                     (
                         spec.name,
                         alias_target,
-                        const_by_name.get(spec.name),
-                        spec.name in const_by_name,
+                        const_val,
+                        has_const_val,
                         spec.enum_value_tuple_len,
                     )
                 )
@@ -692,7 +717,10 @@ class _ClassConstructionMixin:
         self.state.release_class_binding_if_feasible(class_obj)
         for variant in self.state.class_variants(class_obj):
             self._install_class_variant_hooks(scope, context, class_obj, result_var, variant)
-            if not self.state.classes.variant_has_custom_metaclass_new(variant):
+            if not (
+                self.state.classes.variant_has_custom_metaclass_new(variant)
+                or self._variant_has_custom_metaclass_method(variant, "__new__")
+            ):
                 self._install_class_owner_hooks(scope, context, class_obj)
         for meta_var in class_obj.metaclass_variables:
             meta_ctx = self.state.get_variable(scope, context, meta_var)
@@ -747,14 +775,7 @@ class _ClassConstructionMixin:
                 else None
             )
             if isinstance(ir, IRScopeGraph):
-                return {
-                    arg.arg
-                    for arg in (
-                        *ir.args.posonlyargs,
-                        *ir.args.args,
-                        *ir.args.kwonlyargs,
-                    )
-                }
+                return {arg.arg for arg in (*ir.args.posonlyargs, *ir.args.args)[:4]}
         return set()
 
     def _install_class_variant_hooks(
@@ -765,10 +786,6 @@ class _ClassConstructionMixin:
         result_var: "Variable",
         variant,
     ) -> None:
-        hook_key = (class_obj, variant)
-        if hook_key in self._installed_class_variant_hooks:
-            return
-        self._installed_class_variant_hooks.add(hook_key)
         metaclass = variant.metaclass
         if metaclass.kind is not TypeRefKind.USER or not isinstance(metaclass.target, ClassObject):
             return
@@ -783,7 +800,42 @@ class _ClassConstructionMixin:
             kind=VariableKind.TEMPORARY,
         )
         prepared_ctx = self.state.get_variable(scope, context, prepare_result)
-        if self._variant_has_custom_metaclass_method(variant, "__prepare__"):
+
+        hook_key = (class_obj, variant)
+        first_install = hook_key not in self._installed_class_variant_hooks
+        self._installed_class_variant_hooks.add(hook_key)
+        if first_install:
+            meta_method_fields = []
+            for m_ref in self.state.types.mro(metaclass):
+                if m_ref.kind is TypeRefKind.USER and isinstance(m_ref.target, ClassObject):
+                    m_scope = self.state.get_internal_scope(m_ref.target)
+                    if m_scope is not None:
+                        meta_method_fields.append(
+                            self.state.raw_field(
+                                m_scope, m_ref.target.context, m_ref.target, attr("__prepare__")
+                            )
+                        )
+                        meta_method_fields.append(
+                            self.state.raw_field(
+                                m_scope, m_ref.target.context, m_ref.target, attr("__new__")
+                            )
+                        )
+            if meta_method_fields:
+                self.state.dependencies.subscribe(
+                    ("class-meta-methods", class_obj, variant),
+                    tuple(meta_method_fields),
+                    lambda: self._install_class_variant_hooks(
+                        scope, context, class_obj, result_var, variant
+                    ),
+                    run_initial=False,
+                )
+
+        prepare_key = ("prepare", class_obj, variant)
+        if (
+            self._variant_has_custom_metaclass_method(variant, "__prepare__")
+            and prepare_key not in self._installed_class_variant_hooks
+        ):
+            self._installed_class_variant_hooks.add(prepare_key)
             self.solver.special_methods.optional(
                 scope,
                 context,
@@ -799,21 +851,27 @@ class _ClassConstructionMixin:
                     index=10,
                 ),
             )
-        else:
+        elif first_install:
             synthetic_ctx = self.state.get_variable(scope, context, synthetic_namespace)
             self.state._add_var_points_flow(synthetic_ctx, prepared_ctx)
-        self.state.dependencies.subscribe(
-            ("prepared-namespace-result", class_obj, variant),
-            (prepared_ctx,),
-            lambda: self._populate_class_namespace_objects(
-                scope,
-                context,
-                class_obj,
-                self.state.get_points_to(prepared_ctx),
-            ),
-        )
+        if first_install:
+            self.state.dependencies.subscribe(
+                ("prepared-namespace-result", class_obj, variant),
+                (prepared_ctx,),
+                lambda: self._populate_class_namespace_objects(
+                    scope,
+                    context,
+                    class_obj,
+                    self.state.get_points_to(prepared_ctx),
+                ),
+            )
 
-        if self.state.classes.variant_has_custom_metaclass_new(variant):
+        new_key = ("new", class_obj, variant)
+        if (
+            self.state.classes.variant_has_custom_metaclass_new(variant)
+            or self._variant_has_custom_metaclass_method(variant, "__new__")
+        ) and new_key not in self._installed_class_variant_hooks:
+            self._installed_class_variant_hooks.add(new_key)
             meta_var = self._class_object_variable(scope, context, meta_obj, "metaclass")
             self.solver.special_methods.optional(
                 scope,
@@ -883,32 +941,45 @@ class _ClassConstructionMixin:
                 install_type_new_hooks,
             )
 
-        created_class_var = self._class_object_variable(scope, context, class_obj, "created_class")
-        self.solver.special_methods.optional(
-            scope,
-            context,
-            owner=meta_obj,
-            field=attr("__init__"),
-            key_=("class-metaclass-init", class_obj, variant),
-            args_factory=lambda _callee: (created_class_var, name_var, bases_var, prepare_result),
-            kwargs=self._metaclass_keyword_arguments(meta_obj, "__init__", class_obj),
-            target=None,
-            call_site=CallSite(
-                statement=class_obj.ir,
-                scope_name=class_obj.ir.get_qualname(),
-                index=12,
-            ),
-        )
+        if first_install:
+            created_class_var = self._class_object_variable(
+                scope, context, class_obj, "created_class"
+            )
+            self.solver.special_methods.optional(
+                scope,
+                context,
+                owner=meta_obj,
+                field=attr("__init__"),
+                key_=("class-metaclass-init", class_obj, variant),
+                args_factory=lambda _callee: (
+                    created_class_var,
+                    name_var,
+                    bases_var,
+                    prepare_result,
+                ),
+                kwargs=self._metaclass_keyword_arguments(meta_obj, "__init__", class_obj),
+                target=None,
+                call_site=CallSite(
+                    statement=class_obj.ir,
+                    scope_name=class_obj.ir.get_qualname(),
+                    index=12,
+                ),
+            )
 
     def _variant_has_custom_metaclass_method(self, variant, method_name: str) -> bool:
         metaclass = variant.metaclass
         if metaclass.kind is not TypeRefKind.USER or not isinstance(metaclass.target, ClassObject):
             return False
         for type_ref in self.state.types.mro(metaclass):
+            if type_ref.kind is not TypeRefKind.USER or not isinstance(
+                type_ref.target, ClassObject
+            ):
+                continue
+            target = type_ref.target
             if (
-                type_ref.kind is TypeRefKind.USER
-                and isinstance(type_ref.target, ClassObject)
-                and method_name in type_ref.target.ir.get_definitely_declared_names()
+                method_name in target.ir.get_definitely_declared_names()
+                or method_name in target.ir.lexical.locals
+                or bool(self.state.raw_field_points_to(target, attr(method_name)))
             ):
                 return True
         return False
@@ -1088,12 +1159,24 @@ class _ClassConstructionMixin:
                     )
                     self.state._add_var_points_flow(inner_ctx, field_ctx)
             dict_keys_ctx = self.state.raw_field(scope, context, namespace_obj, dict_keys())
+            elem_only_ctx = self.state.raw_field(scope, context, namespace_obj, elem_only())
+            elem_ctx = self.state.raw_field(scope, context, namespace_obj, elem())
+            dyn_connected = False
+            elem_connected = False
 
-            def sync_namespace_keys(ns_obj=namespace_obj, keys_ctx=dict_keys_ctx) -> None:
+            def sync_namespace_keys(
+                ns_obj=namespace_obj,
+                keys_ctx=dict_keys_ctx,
+                eo_ctx=elem_only_ctx,
+                e_ctx=elem_ctx,
+            ) -> None:
+                nonlocal dyn_connected, elem_connected
+                has_non_const_key = False
                 for key_obj in self.state.get_points_to(keys_ctx):
                     if not isinstance(key_obj, ConstantObject) or not isinstance(
                         key_obj.value, str
                     ):
+                        has_non_const_key = True
                         continue
                     attr_name = key_obj.value
                     ns_key_field = self.state.raw_field(scope, context, ns_obj, key(attr_name))
@@ -1104,10 +1187,26 @@ class _ClassConstructionMixin:
                         attr(attr_name),
                     )
                     self.state._add_var_points_flow(ns_key_field, cls_attr_field)
+                if not dyn_connected and not self.state.get_points_to(eo_ctx).is_empty():
+                    dyn_connected = True
+                    dyn_field = self.state.activate_dynamic_attr_writer(
+                        class_obj.container_scope,
+                        class_obj.container_scope.context,
+                        class_obj,
+                    )
+                    self.state._add_var_points_flow(eo_ctx, dyn_field)
+                if has_non_const_key and not elem_connected:
+                    elem_connected = True
+                    dyn_field = self.state.activate_dynamic_attr_writer(
+                        class_obj.container_scope,
+                        class_obj.container_scope.context,
+                        class_obj,
+                    )
+                    self.state._add_var_points_flow(e_ctx, dyn_field)
 
             self.state.dependencies.subscribe(
                 ("class-namespace-sync", class_obj, namespace_obj),
-                (dict_keys_ctx,),
+                (dict_keys_ctx, elem_only_ctx),
                 sync_namespace_keys,
             )
             sync_namespace_keys()

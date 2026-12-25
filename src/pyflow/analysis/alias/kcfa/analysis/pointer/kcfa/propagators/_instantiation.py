@@ -37,6 +37,7 @@ from ..object import (
     FunctionObject,
     InstanceObject,
     MethodObject,
+    NativeObject,
     TupleObject,
 )
 from ..pointer_flow_graph import GuardNode, NormalNode, PointerFlowEdge, PointerFlowKind
@@ -81,12 +82,25 @@ class _ClassInstantiationMixin:
                     message=(f"class {class_obj.ir.get_qualname()} has no analyzed body"),
                 )
             return True
-        constructor_owners = [class_obj]
-        if self.class_hierarchy is not None:
-            try:
-                constructor_owners = self.class_hierarchy.get_mro(class_obj)
-            except Exception:
-                pass
+
+        def _get_constructor_owners():
+            variants = self.state.class_variants(class_obj)
+            if variants:
+                owners = []
+                for variant in variants:
+                    for ref in variant.mro:
+                        if ref.target is not None and ref.target not in owners:
+                            owners.append(ref.target)
+                if owners:
+                    return owners
+            if self.class_hierarchy is not None:
+                try:
+                    return self.class_hierarchy.get_mro(class_obj)
+                except Exception:
+                    pass
+            return [class_obj]
+
+        constructor_owners = _get_constructor_owners()
 
         def _owner_defines_new(owner) -> bool:
             return (
@@ -98,7 +112,17 @@ class _ClassInstantiationMixin:
                 )
             )
 
-        has_custom_new = any(_owner_defines_new(owner) for owner in constructor_owners)
+        def _has_dynamic_new(owners=None) -> bool:
+            for owner in owners if owners is not None else constructor_owners:
+                if not isinstance(owner, ClassObject):
+                    continue
+                if self.state.raw_field_points_to(owner, attr("__new__")):
+                    return True
+            return False
+
+        has_custom_new = any(_owner_defines_new(owner) for owner in constructor_owners) or (
+            _has_dynamic_new(constructor_owners)
+        )
 
         def special_irs(special_name):
             special_var = self.state._get_variable_direct(
@@ -130,9 +154,11 @@ class _ClassInstantiationMixin:
             state = self.state
             dep_key = ("constructor-signature", scope, context, class_obj, call, name)
             sources = set()
+            sources.add(("class-variants", class_obj))
             recovered = False
 
             def problem():
+                owners = _get_constructor_owners()
                 bindings = [
                     bind_arguments(state, scope, context, ir.args, call, leading_positional=1)
                     for ir in candidate_irs
@@ -141,16 +167,44 @@ class _ClassInstantiationMixin:
                     return None
                 # The actual __new__/__init__ may be inherited, rebound or
                 # have its defaults replaced after the definition was lowered.
-                for owner in constructor_owners:
+                for owner in owners:
                     if not isinstance(owner, ClassObject):
                         continue
+                    if name == "__init__":
+                        sources.add(state.raw_field(scope, context, owner, attr("__new__")))
                     cell = state.raw_field(scope, context, owner, attr(name))
                     sources.add(cell)
                     for func in state.get_points_to(cell):
                         if not isinstance(func, FunctionObject):
+                            if isinstance(func, InstanceObject):
+                                sources.add(("class-variants", func.class_obj))
+                                cls_sc = state.get_internal_scope(func.class_obj)
+                                if cls_sc is not None:
+                                    sources.add(
+                                        state.raw_field(
+                                            cls_sc,
+                                            func.class_obj.context,
+                                            func.class_obj,
+                                            attr("__call__"),
+                                        )
+                                    )
+                            if self.dynamic._is_callable_object(func):
+                                return None
                             continue
+                        leading = (
+                            0
+                            if (
+                                isinstance(func, MethodObject)
+                                and (
+                                    func.instance_obj is not None
+                                    or func.ir.is_class_method
+                                    or func.ir.is_static_method
+                                )
+                            )
+                            else 1
+                        )
                         binding = bind_arguments(
-                            state, scope, context, func.ir.args, call, leading_positional=1
+                            state, scope, context, func.ir.args, call, leading_positional=leading
                         )
                         if not binding.definitely_invalid:
                             return None
@@ -176,7 +230,11 @@ class _ClassInstantiationMixin:
                 nonlocal recovered
                 if recovered:
                     return
-                if problem() is None:
+                if problem() is None or (
+                    name == "__init__"
+                    and not has_custom_new
+                    and _has_dynamic_new(_get_constructor_owners())
+                ):
                     recovered = True
                     on_valid()
                 else:
@@ -213,14 +271,15 @@ class _ClassInstantiationMixin:
             self.solver.register_post_fixpoint_check(init_error)
             return True
 
-        def init_may_return_none(func_ir):
+        def init_may_return_none(func_ir) -> str:
             if not isinstance(func_ir, IRScopeGraph):
-                return True
+                return "yes"
             if func_ir.deferred:
                 func_ir = self.ir_translator._get_canonical_graph(func_ir) or func_ir
             bmap = func_ir.block_map()
             visited = set()
             stack = [func_ir.entry_block]
+            saw_dynamic_return = False
             while stack:
                 bid = stack.pop()
                 if bid in visited:
@@ -231,22 +290,29 @@ class _ClassInstantiationMixin:
                     continue
                 term = blk.terminator
                 if isinstance(term, Exit):
-                    return True
+                    return "yes"
                 if isinstance(term, Return):
                     if term.value is None or (
                         isinstance(term.value, ConstOperand) and term.value.value is None
                     ):
-                        return True
+                        return "yes"
+                    if not isinstance(term.value, ConstOperand):
+                        saw_dynamic_return = True
                 else:
                     for succ in func_ir.normal_successors(bid):
                         stack.append(succ)
                     for succ in func_ir.exception_successors(bid):
                         stack.append(succ)
-            return False
+            return "maybe" if saw_dynamic_return else "no"
 
-        init_return_valid = not init_irs or any(
-            init_may_return_none(func_ir) for func_ir in init_irs
-        )
+        init_return_states = [init_may_return_none(func_ir) for func_ir in init_irs]
+        if not init_irs or "yes" in init_return_states:
+            init_return_state = "yes"
+        elif "maybe" in init_return_states:
+            init_return_state = "maybe"
+        else:
+            init_return_state = "no"
+        init_return_valid = init_return_state != "no"
         if not init_return_valid:
             self._unknown_tracker.record(
                 UnknownKind.INVALID_CALL,
@@ -462,8 +528,15 @@ class _ClassInstantiationMixin:
             PointerFlowEdge(guard, NormalNode(ctx_init_base_var), PointerFlowKind.NORMAL)
         )
 
-        if call.target:
-            target_var = self.state.get_variable(scope, context, call.target)
+        init_ret_var = None
+        if init_return_state == "maybe":
+            init_ret_var = self.variable_factory.make_variable(
+                f"$init_ret@{call.call_site.short_id()}",
+                VariableKind.TEMPORARY,
+            )
+
+        target_var = self.state.get_variable(scope, context, call.target) if call.target else None
+        if target_var is not None:
             foreign_guard = GuardNode(
                 lambda edge, pts: PointsToSet.from_objects(
                     [obj for obj in pts if not is_constructed_class_instance(obj)],
@@ -484,7 +557,7 @@ class _ClassInstantiationMixin:
                     PointerFlowKind.NORMAL,
                 )
             )
-            if not init_invalid and init_return_valid:
+            if not init_invalid and init_return_state == "yes":
                 self.state._add_points_flow_edge(
                     PointerFlowEdge(
                         guard,
@@ -492,6 +565,67 @@ class _ClassInstantiationMixin:
                         PointerFlowKind.NORMAL,
                     )
                 )
+            elif not init_invalid and init_return_state == "maybe" and init_ret_var is not None:
+                ctx_init_ret = self.state.get_variable(scope, context, init_ret_var)
+                init_ret_allowed = False
+
+                def _check_init_return(*, allow_empty: bool = False) -> bool:
+                    nonlocal init_ret_allowed
+                    if init_ret_allowed:
+                        return False
+                    ret_pts = self.state.get_points_to(ctx_init_ret)
+                    if allow_empty and ret_pts.is_empty():
+                        init_ret_allowed = True
+                        self.state._add_points_flow_edge(
+                            PointerFlowEdge(
+                                guard,
+                                NormalNode(target_var),
+                                PointerFlowKind.NORMAL,
+                            )
+                        )
+                        return True
+                    for ret_obj in ret_pts:
+                        if (
+                            (isinstance(ret_obj, ConstantObject) and ret_obj.value is None)
+                            or isinstance(ret_obj, NativeObject)
+                            or ret_obj.kind is AllocKind.UNKNOWN
+                        ):
+                            init_ret_allowed = True
+                            self.state._add_points_flow_edge(
+                                PointerFlowEdge(
+                                    guard,
+                                    NormalNode(target_var),
+                                    PointerFlowKind.NORMAL,
+                                )
+                            )
+                            return True
+                    return False
+
+                self.state.dependencies.subscribe(
+                    ("init-return-check", scope, context, call.call_site, class_obj),
+                    (ctx_init_ret,),
+                    _check_init_return,
+                    run_initial=True,
+                )
+                self.schedule_fallback(
+                    ("init-return-empty-fallback", scope, context, call.call_site, class_obj),
+                    lambda: _check_init_return(allow_empty=True),
+                    stratum=2,
+                )
+
+                def _report_init_return() -> None:
+                    if (
+                        not init_ret_allowed
+                        and not self.state.get_points_to(ctx_init_ret).is_empty()
+                    ):
+                        self._unknown_tracker.record(
+                            UnknownKind.INVALID_CALL,
+                            str(call.call_site),
+                            "__init__ returned a non-None value",
+                            context=class_obj.ir.get_qualname(),
+                        )
+
+                self.solver.register_post_fixpoint_check(_report_init_return)
 
         init_callee_var = self.variable_factory.make_variable(
             f"$bound_init@{call.call_site.short_id()}"
@@ -534,7 +668,7 @@ class _ClassInstantiationMixin:
                 bound_init_var,
                 call.args,
                 call.kwargs,
-                None,
+                init_ret_var,
                 call.call_site,
                 call.starred,
             ),
@@ -542,9 +676,15 @@ class _ClassInstantiationMixin:
 
         def schedule_unbound_init() -> None:
             for obj in self.state.get_points_to(ctx_init_callee):
-                if not isinstance(obj, FunctionObject) or isinstance(obj, MethodObject):
+                if isinstance(obj, MethodObject):
                     continue
-                fact = (target, call.call_site, obj)
+                is_plain_fn = isinstance(obj, FunctionObject)
+                is_callable_inst = isinstance(
+                    obj, (InstanceObject, ClassObject)
+                ) and self.dynamic._is_callable_object(obj)
+                if not is_plain_fn and not is_callable_inst:
+                    continue
+                fact = (target_var, scope, context, call.call_site, obj)
                 if fact in self._scheduled_optional_calls:
                     continue
                 self._scheduled_optional_calls.add(fact)
@@ -561,11 +701,11 @@ class _ClassInstantiationMixin:
                     context,
                     CallConstraint(
                         fn_var,
-                        (init_base_var,) + call.args,
+                        (init_base_var,) + call.args if is_plain_fn else call.args,
                         call.kwargs,
-                        None,
+                        init_ret_var,
                         call.call_site,
-                        (False,) + call.starred,
+                        (False,) + call.starred if is_plain_fn else call.starred,
                     ),
                 )
 

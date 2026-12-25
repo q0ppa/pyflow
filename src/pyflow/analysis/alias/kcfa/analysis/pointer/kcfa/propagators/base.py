@@ -25,12 +25,72 @@ class SemanticPropagator(Processor):
 
     domain: str = "generic"
 
+    _SOLVER_ATTRS: tuple[str, ...] = (
+        "state",
+        "config",
+        "context_selector",
+        "class_hierarchy",
+        "builtin_manager",
+        "ir_translator",
+        "variable_factory",
+        "processor",
+        "_unknown_tracker",
+        "_debug_monitor",
+        "_summarized_constraints",
+        "_module_objects",
+        "BUILTIN_FUNCTIONS",
+        "_DYNAMIC_ATTR_FIELD",
+        "_dead_guarded_vars",
+        "_guard_target_sources",
+        "_module_path_lists",
+        "_module_for_path_list",
+        "_dispatched_class_factories",
+        "_class_original_bases",
+        "_class_namespaces",
+        "_class_name_variables",
+        "_class_object_variables",
+        "_installed_class_variant_hooks",
+        "_installed_class_owner_hooks",
+        "_published_type_new",
+        "_scheduled_optional_calls",
+        "_installed_slot_descriptors",
+        "_dynamic_type_irs",
+        "_dynamic_type_classes",
+        "_expanded_dynamic_code",
+        "_compiled_code_sources",
+        "_sys_modules_watched",
+        "_pending_sys_modules_subs",
+        "_enum_members_installed",
+        "_enum_bound_classes",
+        "_opaque_isinstance_classes",
+        "_enum_member_names",
+        "_dataclass_field_names",
+    )
+    _SOLVER_ATTR_SET: frozenset[str] = frozenset(
+        _SOLVER_ATTRS + ("attributes", "classes", "containers", "calls", "dynamic")
+    )
+
     def __init__(self) -> None:
         self._solver: Optional["PointerSolver"] = None
 
     def attach(self, solver: "PointerSolver") -> None:
         """Bind this propagator to its owning ``PointerSolver`` kernel."""
-        self._solver = solver
+        d = self.__dict__
+        d["_solver"] = solver
+        d["solver"] = solver
+        for name in self._SOLVER_ATTRS:
+            if hasattr(solver, name):
+                d[name] = getattr(solver, name)
+        chain = getattr(solver, "_kernel_chain", None)
+        if chain is not None:
+            d["attributes"] = chain.attributes
+            d["classes"] = chain.classes
+            d["containers"] = chain.containers
+            d["calls"] = chain.calls
+            d["dynamic"] = chain.dynamic
+        d["_record_semantic_events"] = bool(
+            getattr(getattr(solver, "config", None), "record_semantic_events", True)
+        )
 
     def on_fixpoint_complete(self, solver: "PointerSolver") -> None:
         """Run optional post-fixpoint checks once the solver worklist drains."""
@@ -46,187 +106,13 @@ class SemanticPropagator(Processor):
         """Handle registration of a new constraint with explicit defining ``context``."""
         return False
 
-    @property
-    def solver(self) -> "PointerSolver":
-        if self._solver is None:
-            raise RuntimeError(f"{type(self).__name__} is not attached to a PointerSolver")
-        return self._solver
-
-    @property
-    def state(self):
-        return self.solver.state
-
-    @property
-    def config(self):
-        return self.solver.config
-
-    @property
-    def context_selector(self):
-        return self.solver.context_selector
-
-    @property
-    def class_hierarchy(self):
-        return self.solver.class_hierarchy
-
-    @property
-    def builtin_manager(self):
-        return self.solver.builtin_manager
-
-    @property
-    def ir_translator(self):
-        return self.solver.ir_translator
-
-    @property
-    def variable_factory(self):
-        return self.solver.variable_factory
-
-    @property
-    def processor(self):
-        return self.solver.processor
-
-    @property
-    def _unknown_tracker(self):
-        return self.solver._unknown_tracker
-
-    @property
-    def _debug_monitor(self):
-        return self.solver._debug_monitor
-
-    @property
-    def _summarized_constraints(self):
-        return self.solver._summarized_constraints
-
-    @property
-    def _module_objects(self):
-        return self.solver._module_objects
-
-    @property
-    def BUILTIN_FUNCTIONS(self):
-        return self.solver.BUILTIN_FUNCTIONS
-
-    @property
-    def _DYNAMIC_ATTR_FIELD(self):
-        return self.solver._DYNAMIC_ATTR_FIELD
-
-    @property
-    def _dead_guarded_vars(self):
-        return self.solver._dead_guarded_vars
-
-    @property
-    def _guard_target_sources(self):
-        return self.solver._guard_target_sources
-
-    @property
-    def _module_path_lists(self):
-        return self.solver._module_path_lists
-
-    @property
-    def _module_for_path_list(self):
-        return self.solver._module_for_path_list
-
-    @property
-    def _dispatched_class_factories(self):
-        return self.solver._dispatched_class_factories
-
-    @property
-    def _class_original_bases(self):
-        return self.solver._class_original_bases
-
-    @property
-    def _class_namespaces(self):
-        return self.solver._class_namespaces
-
-    @property
-    def _class_name_variables(self):
-        return self.solver._class_name_variables
-
-    @property
-    def _class_object_variables(self):
-        return self.solver._class_object_variables
-
-    @property
-    def _installed_class_variant_hooks(self):
-        return self.solver._installed_class_variant_hooks
-
-    @property
-    def _installed_class_owner_hooks(self):
-        return self.solver._installed_class_owner_hooks
-
-    @property
-    def _published_type_new(self):
-        return self.solver._published_type_new
-
-    @property
-    def _scheduled_optional_calls(self):
-        return self.solver._scheduled_optional_calls
-
-    @property
-    def _installed_slot_descriptors(self):
-        return self.solver._installed_slot_descriptors
-
-    @property
-    def _dynamic_type_irs(self):
-        return self.solver._dynamic_type_irs
-
-    @property
-    def _dynamic_type_classes(self):
-        return self.solver._dynamic_type_classes
-
-    @property
-    def _expanded_dynamic_code(self):
-        return self.solver._expanded_dynamic_code
-
-    @property
-    def _compiled_code_sources(self):
-        return self.solver._compiled_code_sources
-
-    @property
-    def _sys_modules_watched(self):
-        return self.solver._sys_modules_watched
-
-    @property
-    def _pending_sys_modules_subs(self):
-        return self.solver._pending_sys_modules_subs
-
-    @property
-    def _enum_members_installed(self):
-        return self.solver._enum_members_installed
-
-    @property
-    def _enum_bound_classes(self):
-        return self.solver._enum_bound_classes
-
-    @property
-    def _opaque_isinstance_classes(self):
-        return self.solver._opaque_isinstance_classes
-
-    @property
-    def _enum_member_names(self):
-        return self.solver._enum_member_names
-
-    @property
-    def _dataclass_field_names(self):
-        return self.solver._dataclass_field_names
-
-    @property
-    def attributes(self):
-        return self.solver.attributes
-
-    @property
-    def classes(self):
-        return self.solver.classes
-
-    @property
-    def containers(self):
-        return self.solver.containers
-
-    @property
-    def calls(self):
-        return self.solver.calls
-
-    @property
-    def dynamic(self):
-        return self.solver.dynamic
+    def __getattr__(self, name: str) -> Any:
+        if name == "solver" or name in self._SOLVER_ATTR_SET:
+            solver = self.__dict__.get("_solver")
+            if solver is None:
+                raise RuntimeError(f"{type(self).__name__} is not attached to a PointerSolver")
+            return getattr(solver, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def add_constraint(
         self, scope: "Scope", context: "AbstractContext", constraint: "Constraint"
@@ -278,7 +164,68 @@ class PropagatorChain(ComposeProcessor):
             containers,
             dynamic,
         ]
+        self._constraint_dispatch = self._build_constraint_dispatch()
         super().__init__(ordered)
+
+    def _build_constraint_dispatch(self) -> Optional[dict[type, Any]]:
+        from ..constraints import (
+            AllocConstraint,
+            AttrDeleteConstraint,
+            AttrReadConstraint,
+            AttrWriteConstraint,
+            AwaitConstraint,
+            BaseResolutionConstraint,
+            CallConstraint,
+            ContainerPreciseConstraint,
+            CopyConstraint,
+            GuardNarrowConstraint,
+            InheritanceConstraint,
+            LoadConstraint,
+            LoadSubscrConstraint,
+            RaiseConstraint,
+            StoreConstraint,
+            StoreSubscrConstraint,
+            SuperResolveConstraint,
+        )
+        from .attributes import AttributeAndDescriptorPropagator
+        from .calls import CallAndCoroutinePropagator
+        from .classes import ClassAndMetaclassPropagator
+        from .containers import ContainerAndSlicePropagator
+        from .dynamic import DynamicAndSuperPropagator
+
+        expected = (
+            (self.calls, CallAndCoroutinePropagator),
+            (self.attributes, AttributeAndDescriptorPropagator),
+            (self.classes, ClassAndMetaclassPropagator),
+            (self.containers, ContainerAndSlicePropagator),
+            (self.dynamic, DynamicAndSuperPropagator),
+        )
+        if not all(type(prop) is cls for prop, cls in expected):
+            return None
+        calls_fn = self.calls.on_new_constraint
+        attrs_fn = self.attributes.on_new_constraint
+        classes_fn = self.classes.on_new_constraint
+        containers_fn = self.containers.on_new_constraint
+        dynamic_fn = self.dynamic.on_new_constraint
+        return {
+            RaiseConstraint: calls_fn,
+            AwaitConstraint: calls_fn,
+            CallConstraint: calls_fn,
+            AttrReadConstraint: attrs_fn,
+            AttrWriteConstraint: attrs_fn,
+            AttrDeleteConstraint: attrs_fn,
+            LoadConstraint: attrs_fn,
+            StoreConstraint: attrs_fn,
+            BaseResolutionConstraint: classes_fn,
+            InheritanceConstraint: classes_fn,
+            ContainerPreciseConstraint: containers_fn,
+            LoadSubscrConstraint: containers_fn,
+            StoreSubscrConstraint: containers_fn,
+            SuperResolveConstraint: dynamic_fn,
+            CopyConstraint: None,
+            AllocConstraint: None,
+            GuardNarrowConstraint: None,
+        }
 
     def attach(self, solver: "PointerSolver") -> None:
         for prop in self.semantic_propagators:
@@ -295,6 +242,14 @@ class PropagatorChain(ComposeProcessor):
         context: "AbstractContext",
         constraint: "Constraint",
     ) -> bool:
+        dispatch = self._constraint_dispatch
+        if dispatch is not None:
+            ctype = type(constraint)
+            if ctype in dispatch:
+                handler = dispatch[ctype]
+                if handler is None:
+                    return False
+                return handler(solver, scope, context, constraint)
         for prop in self.semantic_propagators:
             if prop.on_new_constraint(solver, scope, context, constraint):
                 return True

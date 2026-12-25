@@ -154,10 +154,12 @@ class _FieldOperationsMixin:
         context = scope.context
         target_var = self.state.get_variable(scope, context, c.target)
 
+        record_events = self._record_semantic_events
         for base_obj in pts:
-            self.state.record_semantic_event(
-                PointerEvent(PointerEventKind.LOAD, scope, context, c, base_obj)
-            )
+            if record_events:
+                self.state.record_semantic_event(
+                    PointerEvent(PointerEventKind.LOAD, scope, context, c, base_obj)
+                )
             if c.field == attr("__class__"):
                 builtin = self.state.types.runtime_builtin_class(
                     base_obj,
@@ -167,7 +169,7 @@ class _FieldOperationsMixin:
                     self.solver.handle_new_points_to(
                         target_var, scope, PointsToSet.singleton(builtin, arena=self.state.arena)
                     )
-                    if not isinstance(base_obj, BuiltinInstanceObject):
+                    if not isinstance(base_obj, (BuiltinInstanceObject, ModuleObject)):
                         continue
 
             if (
@@ -357,7 +359,7 @@ class _FieldOperationsMixin:
                     )
                     # Direct copy: module.var -> local.var (bypass field mechanism)
                     self.state._add_var_points_flow(module_var, target_var)
-                    if c.field.name != "__getattr__":
+                    if c.field.name not in {"__getattr__", "__class__"}:
                         # PEP 562: a module-level ``__getattr__`` supplies
                         # attributes that are not defined as globals.  A may
                         # analysis cannot prove absence, so always route the
@@ -675,10 +677,12 @@ class _FieldOperationsMixin:
         context = scope.context
         source_var = self.state.get_variable(scope, context, c.source)
 
+        record_events = self._record_semantic_events
         for base_obj in pts:
-            self.state.record_semantic_event(
-                PointerEvent(PointerEventKind.STORE, scope, context, c, base_obj)
-            )
+            if record_events:
+                self.state.record_semantic_event(
+                    PointerEvent(PointerEventKind.STORE, scope, context, c, base_obj)
+                )
             if (
                 isinstance(base_obj, ModuleObject)
                 and c.field
