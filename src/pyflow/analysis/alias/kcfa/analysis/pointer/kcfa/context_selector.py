@@ -17,8 +17,16 @@ from .context import (
     ParamContext,
     CallSite,
 )
-from .object import AbstractObject, InstanceObject, AllocSite
+from .object import AbstractObject, AllocKind, InstanceObject, AllocSite
 from .heap_policy import AllocationPolicy, HeapAbstraction
+
+_ALLOC_FAMILY_MAP = {
+    AllocKind.INSTANCE: "instances",
+    AllocKind.LIST: "containers",
+    AllocKind.DICT: "containers",
+    AllocKind.SET: "containers",
+    AllocKind.TUPLE: "immutable_containers",
+}
 
 __all__ = ["ContextPolicy", "CallStringPolicy", "ContextSelector", "parse_policy"]
 
@@ -227,55 +235,17 @@ class ContextSelector:
         Returns:
             Context for the allocated object
         """
-        # With explicit heap depth retain the incoming history, not a
-        # history extended by the allocation site itself. Control scopes
-        # (classes and frames) keep their original dispatch policy.
-        from .object import AllocKind
-
-        kind = getattr(alloc_site, "kind", None)
-        family = {
-            AllocKind.INSTANCE: "instances",
-            AllocKind.LIST: "containers",
-            AllocKind.DICT: "containers",
-            AllocKind.SET: "containers",
-            AllocKind.TUPLE: "immutable_containers",
-        }.get(kind)
+        # Retain the incoming context instead of appending the static allocation
+        # site (which is already carried on AbstractObject.alloc_site and would
+        # evict one full level of receiver/type context depth).
+        family = _ALLOC_FAMILY_MAP.get(getattr(alloc_site, "kind", None))
         if family:
             if (
                 self.allocation_policy.depth is not None
                 or getattr(self.allocation_policy.abstraction, family) != "context-sensitive"
             ):
                 return self.allocation_policy.context(current_ctx, family)
-
-        if self.policy in (ContextPolicy.OBJ_1, ContextPolicy.OBJ_2, ContextPolicy.OBJ_3):
-            if isinstance(current_ctx, ObjectContext):
-                return current_ctx.append(alloc_site)
-            else:
-                ctx = ObjectContext((), self._get_depth())
-                return ctx.append(alloc_site)
-
-        elif self.policy in (ContextPolicy.TYPE_1, ContextPolicy.TYPE_2, ContextPolicy.TYPE_3):
-            # For TYPE-sensitive policies, use alloc_type if provided, otherwise alloc_site
-            type_elem = alloc_type if alloc_type is not None else alloc_site
-            if isinstance(current_ctx, TypeContext):
-                return current_ctx.append(type_elem)
-            else:
-                ctx = TypeContext((), self._get_depth())
-                return ctx.append(type_elem)
-
-        elif self.policy in (
-            ContextPolicy.HYBRID_CALL1_OBJ1,
-            ContextPolicy.HYBRID_CALL2_OBJ1,
-            ContextPolicy.HYBRID_CALL1_OBJ2,
-        ):
-            if isinstance(current_ctx, HybridContext):
-                return current_ctx.append_object(alloc_site)
-            else:
-                ctx = HybridContext((), (), self._get_call_k(), self._get_obj_depth())
-                return ctx.append_object(alloc_site)
-
-        else:
-            return current_ctx
+        return current_ctx
 
     def _get_depth(self) -> int:
         """Get depth parameter for current policy."""

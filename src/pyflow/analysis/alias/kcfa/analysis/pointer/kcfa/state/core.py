@@ -68,6 +68,7 @@ class PointerAnalysisState(
         worklist_seed: int = 0,
         arena: Optional[AnalysisArena] = None,
         track_local_deltas: bool = False,
+        record_semantic_events: bool = True,
     ):
         """Initialize empty analysis state.
 
@@ -80,6 +81,7 @@ class PointerAnalysisState(
         from ..type_universe import TypeUniverse
 
         self._builtin_base_name_cache: Dict[Any, Optional[str]] = {}
+        self._effective_subclasses: Dict[Any, Set[Any]] = defaultdict(set)
         self.types = TypeUniverse(self)
         self.facts = FactStore(track_local=track_local_deltas)
         self._points_to_rel = self.facts.points_to_relation(
@@ -183,6 +185,7 @@ class PointerAnalysisState(
             worklist_seed,
             arena=self.arena,
             resolve_node=self._resolve_pfg_node,
+            redirections=self._pointer_flow_graph._redirections,
         )
         self._static_policy = worklist_policy
         self._static_random = random.Random(worklist_seed + 1)
@@ -207,6 +210,7 @@ class PointerAnalysisState(
         self._traceback_scopes = None
         self._traceback_frames = {}
         self.class_hierarchy = None
+        self._record_semantic_events: bool = record_semantic_events
         self._semantic_events = self.facts.get_or_create_seq(
             "semantic_events",
             hydrate_in_summary=False,
@@ -230,7 +234,10 @@ class PointerAnalysisState(
         self._scope_manager = None
 
     def _resolve_pfg_node(self, node: PointerFlowNode) -> PointerFlowNode:
-        return self._pointer_flow_graph.get_representative(node)
+        pfg = self._pointer_flow_graph
+        if not pfg._redirections:
+            return node
+        return pfg.get_representative(node)
 
     def _pop_deque(self, queue: Deque[Any]):
         if self._static_policy == "fifo":
@@ -289,7 +296,12 @@ class PointerAnalysisState(
 
     def record_semantic_event(self, event) -> None:
         """Record a load/store/call event for downstream semantic analyses."""
-        self._semantic_events.append(event)
+        if not self._record_semantic_events:
+            return
+        cfg = getattr(self, "config", None)
+        if cfg is not None and not getattr(cfg, "record_semantic_events", True):
+            return
+        self._semantic_events.append_item(event)
 
     @property
     def constraint_definitions(self):

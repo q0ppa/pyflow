@@ -415,6 +415,7 @@ class Worklist:
         seed: int = 0,
         arena: Optional[AnalysisArena] = None,
         resolve_node: Optional[Callable[[PointerFlowNode], PointerFlowNode]] = None,
+        redirections: Optional[Dict[Any, Any]] = None,
     ):
         if policy not in ("fifo", "lifo", "random"):
             raise ValueError(f"unsupported worklist policy: {policy}")
@@ -422,23 +423,21 @@ class Worklist:
         self._random = random.Random(seed)
         self.arena = arena
         self._resolve_node = resolve_node
+        self._redirections = redirections
         self.items_list = deque()
         self.items_dict = {}
         self._next_index = 0
 
     def add(self, content: Tuple[Scope, PointerFlowNode, PointsToSet]):
         scope, node, pts = content
-        if self._resolve_node is not None:
+        if self._resolve_node is not None and (self._redirections is None or self._redirections):
             node = self._resolve_node(node)
-        assert isinstance(node, PointerFlowNode), f"node must be a PFNode, but got {type(node)}"
-        if isinstance(node, NormalNode):
-            assert isinstance(node.var, Ctx), f"node.var must be a Ctx, but got {type(node.var)}"
         if self.arena is not None and pts.arena is not self.arena:
             pts = pts.rebase(self.arena)
 
         # Check if node already in worklist
-        if node in self.items_dict:
-            item = self.items_dict[node]
+        item = self.items_dict.get(node)
+        if item is not None:
             # Merge points-to sets
             item[2].val = item[2].val.union(pts)
         else:
@@ -451,6 +450,13 @@ class Worklist:
         """Merge queued entries for cycle-collapsed nodes onto their representatives."""
         if not self.items_dict:
             return
+        if self._redirections is not None and not self._redirections:
+            return
+        owner = getattr(get_rep, "__self__", None)
+        if owner is not None:
+            owner_redirs = getattr(owner, "_redirections", None)
+            if owner_redirs is not None and not owner_redirs:
+                return
         retargeted = []
         for node in list(self.items_dict):
             rep = get_rep(node)

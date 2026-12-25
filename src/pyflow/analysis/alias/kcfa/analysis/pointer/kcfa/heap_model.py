@@ -123,6 +123,10 @@ _DYNAMIC_ATTR_FIELD = Field(FieldKind.ATTRIBUTE, DYNAMIC_ATTR_NAME, None)
 _ATTR_FIELD_CACHE: Dict[str, Field] = {DYNAMIC_ATTR_NAME: _DYNAMIC_ATTR_FIELD}
 _KEY_FIELD_CACHE: Dict[str, Field] = {}
 _MAX_FIELD_CACHE_SIZE = 65536
+_ATTR_KIND = FieldKind.ATTRIBUTE
+_KEY_KIND = FieldKind.KEY
+_FIELD_NEW = object.__new__
+_FIELD_SETATTR = object.__setattr__
 
 # Keep common tuple destructuring and short argument lists precise. Long
 # sequences already have a live element summary; avoid a second cell per item.
@@ -140,9 +144,14 @@ def key(key_name: str) -> Field:
     Returns:
         Field for specific key access
     """
-    if isinstance(key_name, complex) and not key_name.imag:
-        key_name = key_name.real
-    if isinstance(key_name, bool):
+    if type(key_name) is str:
+        try:
+            return _KEY_FIELD_CACHE[key_name]
+        except KeyError:
+            pass
+    elif isinstance(key_name, complex) and not key_name.imag:
+        key_name = str(key_name.real)
+    elif isinstance(key_name, bool):
         # Python treats ``False``/``True`` as integer keys 0/1.
         key_name = str(int(key_name))
     elif isinstance(key_name, float) and key_name.is_integer():
@@ -153,7 +162,11 @@ def key(key_name: str) -> Field:
     cached = _KEY_FIELD_CACHE.get(key_name)
     if cached is not None:
         return cached
-    fld = Field(FieldKind.KEY, key_name, None)
+    fld = _FIELD_NEW(Field)
+    _FIELD_SETATTR(fld, "kind", _KEY_KIND)
+    _FIELD_SETATTR(fld, "name", key_name)
+    _FIELD_SETATTR(fld, "index", None)
+    _FIELD_SETATTR(fld, "_cached_hash", hash((_KEY_KIND, key_name, None)))
     if len(_KEY_FIELD_CACHE) < _MAX_FIELD_CACHE_SIZE:
         _KEY_FIELD_CACHE[key_name] = fld
     return fld
@@ -172,13 +185,19 @@ def attr(name: str) -> Field:
         >>> attr("foo")
         Field(kind=FieldKind.ATTRIBUTE, name="foo")
     """
-    cached = _ATTR_FIELD_CACHE.get(name)
-    if cached is not None:
-        return cached
-    fld = Field(FieldKind.ATTRIBUTE, name, None)
-    if len(_ATTR_FIELD_CACHE) < _MAX_FIELD_CACHE_SIZE:
-        _ATTR_FIELD_CACHE[name] = fld
-    return fld
+    try:
+        return _ATTR_FIELD_CACHE[name]
+    except KeyError:
+        if name is None:
+            raise ValueError("ATTRIBUTE field must have name")
+        fld = _FIELD_NEW(Field)
+        _FIELD_SETATTR(fld, "kind", _ATTR_KIND)
+        _FIELD_SETATTR(fld, "name", name)
+        _FIELD_SETATTR(fld, "index", None)
+        _FIELD_SETATTR(fld, "_cached_hash", hash((_ATTR_KIND, name, None)))
+        if len(_ATTR_FIELD_CACHE) < _MAX_FIELD_CACHE_SIZE:
+            _ATTR_FIELD_CACHE[name] = fld
+        return fld
 
 
 def elem() -> Field:

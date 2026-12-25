@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 from enum import Enum
 from typing import Any
 
 _MAX_DESCRIBE_CACHE = 32768
-_DESCRIBE_CACHE: dict[Any, str] = {}
+_DESCRIBE_EVICT_BATCH = _MAX_DESCRIBE_CACHE // 4
+_DESCRIBE_CACHE: OrderedDict[Any, str] = OrderedDict()
 _FOLD_THRESHOLD = 96
 
 
@@ -144,13 +146,17 @@ def _describe(value: Any) -> str:
             cache_key = (type(value), value)
             cached = _DESCRIBE_CACHE.get(cache_key)
             if cached is not None:
+                _DESCRIBE_CACHE.move_to_end(cache_key)
                 return cached
         except TypeError:
             cache_key = None
     result = _describe_uncached(value)
     if cache_key is not None:
-        if len(_DESCRIBE_CACHE) >= _MAX_DESCRIBE_CACHE:
-            _DESCRIBE_CACHE.clear()
+        if cache_key not in _DESCRIBE_CACHE and len(_DESCRIBE_CACHE) >= _MAX_DESCRIBE_CACHE:
+            for _ in range(_DESCRIBE_EVICT_BATCH):
+                if not _DESCRIBE_CACHE:
+                    break
+                _DESCRIBE_CACHE.popitem(last=False)
         _DESCRIBE_CACHE[cache_key] = result
     return result
 

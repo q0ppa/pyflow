@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from itertools import product
 from typing import FrozenSet, Iterable, Optional, Set, Tuple, TYPE_CHECKING
 
@@ -187,6 +188,26 @@ class _ClassStateMixin:
         """Remember a lookup that depends on the owner's effective bases."""
         self._class_inheritance_lookups[owner].add((field, selector))
 
+    def _invalidate_builtin_base_name_cache(self, owner: "ClassObject") -> None:
+        cache = self._builtin_base_name_cache
+        if not cache:
+            return
+        pending = deque([owner])
+        seen = set()
+        hierarchy = self.class_hierarchy
+        eff_subs = self._effective_subclasses
+        while pending:
+            cur = pending.popleft()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            cache.pop(cur, None)
+            if hierarchy is not None:
+                pending.extend(hierarchy.get_subclasses(cur))
+            subs = eff_subs.get(cur)
+            if subs:
+                pending.extend(subs)
+
     def record_effective_base_sequence(
         self,
         owner: "ClassObject",
@@ -198,7 +219,10 @@ class _ClassStateMixin:
         if sequence in self._effective_base_sequences[key]:
             return False
         self._effective_base_sequences[key].add(sequence)
-        self._builtin_base_name_cache.clear()
+        for ref in sequence:
+            if ref.kind is TypeRefKind.USER and isinstance(ref.target, ClassObject):
+                self._effective_subclasses[ref.target].add(owner)
+        self._invalidate_builtin_base_name_cache(owner)
 
         self._update_singleton_class_hierarchy(owner)
         self.refresh_class_variants(owner)
@@ -246,7 +270,7 @@ class _ClassStateMixin:
         variants = self.class_variants(owner)
         if not variants:
             return False
-        if all(self.classes.variant_has_custom_metaclass_new(v) for v in variants):
+        if all(self.classes.variant_definitely_has_custom_metaclass_new(v) for v in variants):
             # A definitely selected user-defined metaclass ``__new__`` owns
             # the class statement's result.  Its arbitrary return value flows
             # to the deferred target through the construction call instead of
@@ -318,10 +342,10 @@ class _ClassStateMixin:
                 result = type_ref.name
                 break
         if result is None:
-            pending = [class_obj]
+            pending = deque([class_obj])
             seen = set()
             while pending:
-                cur = pending.pop(0)
+                cur = pending.popleft()
                 if cur in seen:
                     continue
                 seen.add(cur)

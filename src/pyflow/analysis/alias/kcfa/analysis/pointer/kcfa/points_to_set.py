@@ -197,6 +197,26 @@ def _iter_bits(mask: int) -> Iterator[int]:
         mask ^= least_bit
 
 
+def _iter_masks(
+    id_to_obj: List["AbstractObject"], cm_mask: int, im_mask: int, objs_mask: int
+) -> Iterator["AbstractObject"]:
+    mask = cm_mask
+    while mask:
+        least = mask & -mask
+        yield id_to_obj[least.bit_length() - 1]
+        mask ^= least
+    mask = im_mask
+    while mask:
+        least = mask & -mask
+        yield id_to_obj[least.bit_length() - 1]
+        mask ^= least
+    mask = objs_mask
+    while mask:
+        least = mask & -mask
+        yield id_to_obj[least.bit_length() - 1]
+        mask ^= least
+
+
 @dataclass(frozen=True, repr=False, eq=False)
 class PointsToSet:
     """Immutable bitset-backed set of abstract objects.
@@ -496,24 +516,19 @@ class PointsToSet:
         )
 
     def __iter__(self) -> Iterator["AbstractObject"]:
-        if not (self.objs_mask or self.classmethods_mask or self.instancemethods_mask):
-            return
+        objs_mask = self.objs_mask
+        cm_mask = self.classmethods_mask
+        im_mask = self.instancemethods_mask
+        if not (objs_mask or cm_mask or im_mask):
+            return iter(())
         id_to_obj = self.arena._id_to_obj
-        mask = self.classmethods_mask
-        while mask:
-            least = mask & -mask
-            yield id_to_obj[least.bit_length() - 1]
-            mask ^= least
-        mask = self.instancemethods_mask
-        while mask:
-            least = mask & -mask
-            yield id_to_obj[least.bit_length() - 1]
-            mask ^= least
-        mask = self.objs_mask
-        while mask:
-            least = mask & -mask
-            yield id_to_obj[least.bit_length() - 1]
-            mask ^= least
+        if not (cm_mask or im_mask) and (objs_mask & (objs_mask - 1)) == 0:
+            return iter((id_to_obj[objs_mask.bit_length() - 1],))
+        if not (objs_mask or im_mask) and (cm_mask & (cm_mask - 1)) == 0:
+            return iter((id_to_obj[cm_mask.bit_length() - 1],))
+        if not (objs_mask or cm_mask) and (im_mask & (im_mask - 1)) == 0:
+            return iter((id_to_obj[im_mask.bit_length() - 1],))
+        return _iter_masks(id_to_obj, cm_mask, im_mask, objs_mask)
 
     def __contains__(self, obj: "AbstractObject") -> bool:
         if self.arena is None:

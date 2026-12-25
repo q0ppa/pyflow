@@ -64,6 +64,10 @@ from .structures import (
 )
 
 _PRECISE_POSITIONS = frozenset(str(i) for i in range(SEQUENCE_POSITION_LIMIT))
+_TRACEBACK_FIELDS = frozenset({"__traceback__", "tb_frame", "tb_next"})
+_DICT_KEYS_FIELD = dict_keys()
+_FAST_VAR_KINDS = frozenset({VariableKind.LOCAL, VariableKind.PARAMETER, VariableKind.TEMPORARY})
+_REACHABLE_SRC_TAG = object()
 
 
 def _storage_field(obj, field):
@@ -229,9 +233,11 @@ class _FieldsAndVarsStateMixin:
         if super_mask and (new_pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
 
-        self.dependencies.notify_growth(raw_var)
-        if var is not raw_var:
-            self.dependencies.notify_growth(var)
+        deps = self.dependencies
+        if raw_var in deps._by_source or raw_var in deps._once_by_source:
+            deps.notify_growth(raw_var)
+        if var is not raw_var and (var in deps._by_source or var in deps._once_by_source):
+            deps.notify_growth(var)
         if type(raw_var) is Ctx and type(raw_var.content) is FieldAccess:
             self._notify_field_population(raw_var.content)
 
@@ -281,9 +287,11 @@ class _FieldsAndVarsStateMixin:
         super_mask = self.arena.super_mask
         if super_mask and (pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
-        self.dependencies.notify_growth(raw_var)
-        if var is not raw_var:
-            self.dependencies.notify_growth(var)
+        deps = self.dependencies
+        if raw_var in deps._by_source or raw_var in deps._once_by_source:
+            deps.notify_growth(raw_var)
+        if var is not raw_var and (var in deps._by_source or var in deps._once_by_source):
+            deps.notify_growth(var)
         if not pts.is_empty() and type(raw_var) is Ctx and type(raw_var.content) is FieldAccess:
             self._notify_field_population(raw_var.content)
         return True
@@ -571,28 +579,29 @@ class _FieldsAndVarsStateMixin:
 
     def record_object_attr_field(self, obj: "AbstractObject", field: "Field") -> None:
         """Index a concrete attribute field on ``obj`` and notify listeners."""
-        if field.kind is FieldKind.ATTRIBUTE and field.name in {
-            "__traceback__",
-            "tb_frame",
-            "tb_next",
-        }:
-            self._connect_traceback_field(obj, field)
-        if field == dict_keys() and isinstance(obj, (InstanceObject, FunctionObject)):
+        kind = field.kind
+        if kind is FieldKind.ATTRIBUTE:
+            name = field.name
+            if name in _TRACEBACK_FIELDS:
+                self._connect_traceback_field(obj, field)
+            if (
+                name
+                and field is not _DYNAMIC_ATTR_FIELD
+                and name != "<unknown>"
+                and not name.startswith("$")
+                and not name.startswith("__pyflow_comp_")
+            ):
+                attrs = self._object_attr_fields[obj]
+                if name not in attrs:
+                    attrs.add(name)
+                    deps = self.dependencies
+                    dep_key = ("object-attr-fields", obj)
+                    if dep_key in deps._by_source or dep_key in deps._once_by_source:
+                        deps.notify_growth(dep_key)
+        elif kind is FieldKind.DICT_KEYS and isinstance(obj, (InstanceObject, FunctionObject)):
             self._publish_attr_keys(
                 obj, self._field_ctx_cache[(obj, field)], self._named_attr_writers.get(obj, ())
             )
-        if (
-            field.kind is FieldKind.ATTRIBUTE
-            and field.name
-            and field != dynamic_attr()
-            and field.name != "<unknown>"
-            and not field.name.startswith("$")
-            and not field.name.startswith("__pyflow_comp_")
-        ):
-            attrs = self._object_attr_fields[obj]
-            if field.name not in attrs:
-                attrs.add(field.name)
-                self.dependencies.notify_growth(("object-attr-fields", obj))
 
     def get_variable(
         self, scope: "Scope", context: "AbstractContext", var: "Variable", *, create: bool = True
@@ -600,29 +609,36 @@ class _FieldsAndVarsStateMixin:
         var_kind = var.kind
         var_name = var.name
         ssa_version = var.ssa_version
-        if (
-            ssa_version is None
-            and var_kind in (VariableKind.LOCAL, VariableKind.PARAMETER, VariableKind.TEMPORARY)
-            and not var_name.startswith("$const")
-        ):
-            registers = self._heap.heap.get((context, scope))
-            if registers is not None:
-                cvar = registers.get(var_name)
-                if cvar is not None:
-                    return cvar
-            resolved_var = (
-                var
-                if type(var) is Variable
-                else self._variable_factory.make_variable(var_name, var_kind)
-            )
-            cvar = Ctx(context, scope, resolved_var)
-            if not create:
-                return cvar
-            if registers is None:
-                self._heap.heap[(context, scope)] = {var_name: cvar}
+        if ssa_version is None and not var_name.startswith("$const"):
+            if var_kind in _FAST_VAR_KINDS:
+                owner_scope = scope
+                owner_context = context
+                ctx_key = (context, scope)
+            elif var_kind is VariableKind.GLOBAL:
+                owner_scope = scope.module
+                owner_context = owner_scope.context
+                ctx_key = (owner_scope,)
             else:
-                registers[var_name] = cvar
-            return cvar
+                ctx_key = None
+            if ctx_key is not None:
+                registers = self._heap.heap.get(ctx_key)
+                if registers is not None:
+                    cvar = registers.get(var_name)
+                    if cvar is not None:
+                        return cvar
+                resolved_var = (
+                    var
+                    if type(var) is Variable
+                    else self._variable_factory.make_variable(var_name, var_kind)
+                )
+                cvar = Ctx(owner_context, owner_scope, resolved_var)
+                if not create:
+                    return cvar
+                if registers is None:
+                    self._heap.heap[ctx_key] = {var_name: cvar}
+                else:
+                    registers[var_name] = cvar
+                return cvar
 
         owner_scope = scope
         owner_context = context
@@ -1062,33 +1078,56 @@ class _FieldsAndVarsStateMixin:
         seen_objs: Set[AbstractObject] = set()
         watched_sources: Set[Hashable] = {root_source}
         last_pts: Dict[Hashable, PointsToSet] = {}
+        dirty_sources: Deque[Hashable] = deque((root_source,))
+        dirty_set: Set[Hashable] = {root_source}
+        running = False
 
         def step() -> None:
-            pending_sources: Deque[Hashable] = deque()
-            for src in tuple(watched_sources):
-                pts = self.get_points_to(src)
-                if last_pts.get(src) != pts:
-                    pending_sources.append(src)
-            while pending_sources:
-                src = pending_sources.popleft()
-                pts = self.get_points_to(src)
-                prev = last_pts.get(src)
-                if prev == pts:
-                    continue
-                delta = pts - prev if prev is not None and pts.arena is prev.arena else pts
-                last_pts[src] = pts
-                for obj in delta:
-                    if obj in seen_objs:
+            nonlocal running
+            if running:
+                return
+            running = True
+            try:
+                root_pts = self.get_points_to(root_source)
+                if root_source not in dirty_set and last_pts.get(root_source) != root_pts:
+                    dirty_set.add(root_source)
+                    dirty_sources.append(root_source)
+                while dirty_sources:
+                    src = dirty_sources.popleft()
+                    dirty_set.discard(src)
+                    pts = self.get_points_to(src)
+                    prev = last_pts.get(src)
+                    if prev == pts:
                         continue
-                    seen_objs.add(obj)
-                    if obj_types is None or isinstance(obj, obj_types):
-                        handler(obj)
-                    if expand_types is None or isinstance(obj, expand_types):
-                        extra_srcs = [s for s in expand_fn(obj) if s not in watched_sources]
-                        if extra_srcs:
-                            watched_sources.update(extra_srcs)
-                            self.dependencies.add_sources(key, extra_srcs)
-                            pending_sources.extend(extra_srcs)
+                    delta = pts - prev if prev is not None and pts.arena is prev.arena else pts
+                    last_pts[src] = pts
+                    for obj in delta:
+                        if obj in seen_objs:
+                            continue
+                        seen_objs.add(obj)
+                        if obj_types is None or isinstance(obj, obj_types):
+                            handler(obj)
+                        if expand_types is None or isinstance(obj, expand_types):
+                            for s in expand_fn(obj):
+                                if s not in watched_sources:
+                                    watched_sources.add(s)
+                                    self.dependencies.subscribe(
+                                        (_REACHABLE_SRC_TAG, key, s),
+                                        (s,),
+                                        lambda _s=s: _on_extra_source(_s),
+                                        run_initial=False,
+                                    )
+                                    if s not in dirty_set:
+                                        dirty_set.add(s)
+                                        dirty_sources.append(s)
+            finally:
+                running = False
+
+        def _on_extra_source(src: Hashable) -> None:
+            if src not in dirty_set:
+                dirty_set.add(src)
+                dirty_sources.append(src)
+            step()
 
         added = self.dependencies.subscribe(
             key,

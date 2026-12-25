@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from itertools import product
-from typing import TYPE_CHECKING, FrozenSet, Iterable, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
+from .heap_model import attr
 from .type_ref import (
     ClassConstructionKind,
     ClassConstructionState,
@@ -14,7 +15,6 @@ from .type_ref import (
     TypeRefKind,
 )
 from .object import ClassObject
-from .stable_key import stable_token
 
 if TYPE_CHECKING:
     from .object import ClassObject
@@ -176,6 +176,24 @@ class ClassSemantics:
                 )
                 if not metaclass_refs:
                     return
+                self._subscribe_metaclass_hierarchy(owner, metaclass_refs)
+                for explicit_ref in metaclass_refs:
+                    metaclass, error = self.select_metaclass((explicit_ref,))
+                    if error is not None:
+                        state._invalid_class_variants[owner].add(
+                            InvalidClassVariant(owner, (), error)
+                        )
+                        continue
+                    if metaclass is not None:
+                        state._class_variants[owner].add(
+                            ClassVariant(
+                                owner=owner,
+                                effective_bases=(),
+                                metaclass=metaclass,
+                                mro=(TypeRef.user(owner), TypeRef.builtin("object")),
+                            )
+                        )
+                return
             self._subscribe_metaclass_hierarchy(owner, metaclass_refs)
             metaclass, error = self.select_metaclass(metaclass_refs)
             if error is not None:
@@ -220,11 +238,24 @@ class ClassSemantics:
 
         from .class_hierarchy import MROError
 
+        explicit_meta_options: Tuple[Optional[TypeRef], ...]
+        if owner.metaclass_variables:
+            explicit_meta_options = tuple(
+                ref
+                for ref in self.metaclass_refs_for_class(owner)
+                if ref.kind is not TypeRefKind.OPAQUE
+            )
+            if not explicit_meta_options:
+                return
+            self._subscribe_metaclass_hierarchy(owner, explicit_meta_options)
+        else:
+            explicit_meta_options = (None,)
+
         for selected in product(*sequence_options):
             base_refs = tuple(base_ref for sequence in selected for base_ref in sequence)
             self._subscribe_base_hierarchy(owner, base_refs)
             pending_base = False
-            parent_mro_options = []
+            parent_options = []
             for base_ref in base_refs:
                 if (
                     base_ref.kind is TypeRefKind.USER
@@ -240,30 +271,40 @@ class ClassSemantics:
                             break
                     base_variants = self.variants(base_cls)
                     if base_variants:
-                        parent_mro_options.append(
-                            tuple(
-                                sorted(
-                                    (v.mro for v in base_variants),
-                                    key=lambda m: tuple(stable_token(r) for r in m),
+                        if len(base_variants) == 1:
+                            only_variant = next(iter(base_variants))
+                            parent_options.append(((only_variant.mro, only_variant.metaclass),))
+                        else:
+                            parent_options.append(
+                                tuple(
+                                    sorted(
+                                        ((v.mro, v.metaclass) for v in base_variants),
+                                        key=lambda item: (
+                                            state.types.mro_sort_key(item[0]),
+                                            state.types.ref_token(item[1]),
+                                        ),
+                                    )
                                 )
                             )
-                        )
                     else:
-                        parent_mro_options.append((state.types.mro(base_ref),))
+                        parent_options.append(((state.types.mro(base_ref), None),))
                 else:
-                    parent_mro_options.append((state.types.mro(base_ref),))
+                    parent_options.append(((state.types.mro(base_ref), None),))
             if pending_base:
                 continue
 
             mro_combo_count = 1
-            for opts in parent_mro_options:
+            for opts in parent_options:
                 mro_combo_count *= len(opts)
             if mro_combo_count > state.MAX_BASE_COMBINATIONS:
-                mro_sequences = (None,)
+                parent_combos = (None,)
             else:
-                mro_sequences = product(*parent_mro_options)
+                parent_combos = product(*parent_options)
 
-            for parent_mros in mro_sequences:
+            for parent_combo in parent_combos:
+                parent_mros = (
+                    None if parent_combo is None else tuple(item[0] for item in parent_combo)
+                )
                 try:
                     mro_tail = state.types.c3_mro_for_bases(base_refs, parent_mros=parent_mros)
                 except MROError as error:
@@ -271,38 +312,44 @@ class ClassSemantics:
                         InvalidClassVariant(owner, base_refs, str(error))
                     )
                     continue
-                metaclass_candidates = []
-                if owner.metaclass_variables:
-                    metaclass_candidates.extend(
-                        ref
-                        for ref in self.metaclass_refs_for_class(owner)
-                        if ref.kind is not TypeRefKind.OPAQUE
+                base_meta_refs: List[TypeRef] = []
+                if parent_combo is None:
+                    for base_ref in base_refs:
+                        base_meta_refs.extend(state.types.metaclass(base_ref))
+                else:
+                    for base_ref, (_, variant_meta) in zip(base_refs, parent_combo):
+                        if variant_meta is not None:
+                            base_meta_refs.append(variant_meta)
+                        else:
+                            base_meta_refs.extend(state.types.metaclass(base_ref))
+                if base_meta_refs:
+                    self._subscribe_metaclass_hierarchy(owner, base_meta_refs)
+                for explicit_ref in explicit_meta_options:
+                    metaclass_candidates = (
+                        [explicit_ref, *base_meta_refs]
+                        if explicit_ref is not None
+                        else base_meta_refs
                     )
-                    if not metaclass_candidates:
+                    metaclass, error = self.select_metaclass(metaclass_candidates)
+                    if error is not None or metaclass is None:
+                        state._invalid_class_variants[owner].add(
+                            InvalidClassVariant(owner, base_refs, error or "invalid metaclass")
+                        )
                         continue
-                for base_ref in base_refs:
-                    metaclass_candidates.extend(state.types.metaclass(base_ref))
-                self._subscribe_metaclass_hierarchy(owner, metaclass_candidates)
-                metaclass, error = self.select_metaclass(metaclass_candidates)
-                if error is not None or metaclass is None:
-                    state._invalid_class_variants[owner].add(
-                        InvalidClassVariant(owner, base_refs, error or "invalid metaclass")
+                    state._class_variants[owner].add(
+                        ClassVariant(
+                            owner=owner,
+                            effective_bases=base_refs,
+                            metaclass=metaclass,
+                            mro=(TypeRef.user(owner), *mro_tail),
+                        )
                     )
-                    continue
-                state._class_variants[owner].add(
-                    ClassVariant(
-                        owner=owner,
-                        effective_bases=base_refs,
-                        metaclass=metaclass,
-                        mro=(TypeRef.user(owner), *mro_tail),
-                    )
-                )
 
-    def variant_has_custom_metaclass_new(self, variant: ClassVariant) -> bool:
+    def _metaclass_new_candidates(self, variant: ClassVariant) -> List[ClassObject]:
         state = self._state
         metaclass = variant.metaclass
         if metaclass.kind is not TypeRefKind.USER or not isinstance(metaclass.target, ClassObject):
-            return False
+            return []
         candidates = [metaclass.target]
         meta_variants = self.variants(metaclass.target)
         if meta_variants:
@@ -317,9 +364,30 @@ class ClassSemantics:
                 candidates = list(state.class_hierarchy.get_mro(metaclass.target))
             except Exception:
                 pass
-        return any(
-            "__new__" in candidate.ir.get_definitely_declared_names() for candidate in candidates
-        )
+        return candidates
+
+    def variant_has_custom_metaclass_new(self, variant: ClassVariant) -> bool:
+        state = self._state
+        new_field = attr("__new__")
+        for candidate in self._metaclass_new_candidates(variant):
+            if (
+                "__new__" in candidate.ir.get_definitely_declared_names()
+                or candidate in state._dynamic_attr_written
+                or state.get_attribute_presence(candidate, new_field).may_exist
+            ):
+                return True
+        return False
+
+    def variant_definitely_has_custom_metaclass_new(self, variant: ClassVariant) -> bool:
+        state = self._state
+        new_field = attr("__new__")
+        for candidate in self._metaclass_new_candidates(variant):
+            if (
+                "__new__" in candidate.ir.get_definitely_declared_names()
+                or state.get_attribute_presence(candidate, new_field).must_exist
+            ):
+                return True
+        return False
 
     def construction_state(self, owner: "ClassObject") -> ClassConstructionState:
         self.refresh_variants(owner)

@@ -87,7 +87,31 @@ class TypeUniverse:
         self._user_ref_cache: Dict[ClassObject, TypeRef] = {}
         self._user_mro_cache: Dict[ClassObject, Tuple[TypeRef, ...]] = {}
         self._builtin_mro_cache: Dict[str, Tuple[TypeRef, ...]] = {}
+        self._ref_token_cache: Dict[TypeRef, str] = {}
+        self._mro_sort_key_cache: Dict[Tuple[TypeRef, ...], Tuple[str, ...]] = {}
+        self._variant_sort_key_cache: Dict[object, Tuple[Tuple[str, ...], str]] = {}
         self._object_ref = TypeRef.builtin("object")
+
+    def ref_token(self, type_ref: TypeRef) -> str:
+        cached = self._ref_token_cache.get(type_ref)
+        if cached is None:
+            cached = stable_token(type_ref)
+            self._ref_token_cache[type_ref] = cached
+        return cached
+
+    def mro_sort_key(self, mro: Tuple[TypeRef, ...]) -> Tuple[str, ...]:
+        cached = self._mro_sort_key_cache.get(mro)
+        if cached is None:
+            cached = tuple(self.ref_token(r) for r in mro)
+            self._mro_sort_key_cache[mro] = cached
+        return cached
+
+    def variant_sort_key(self, variant) -> Tuple[Tuple[str, ...], str]:
+        cached = self._variant_sort_key_cache.get(variant)
+        if cached is None:
+            cached = (self.mro_sort_key(variant.mro), self.ref_token(variant.metaclass))
+            self._variant_sort_key_cache[variant] = cached
+        return cached
 
     @classmethod
     def runtime_builtin_class(cls, obj: AbstractObject, context):
@@ -177,17 +201,14 @@ class TypeUniverse:
                 # Callers needing alternative-sensitive behavior iterate the
                 # variants directly.  This merged view remains conservative and
                 # deterministic across PYTHONHASHSEED values.
-                ordered_variants = sorted(
-                    variants,
-                    key=lambda v: (
-                        tuple(stable_token(r) for r in v.mro),
-                        stable_token(v.metaclass),
-                    ),
-                )
-                refs = []
-                for variant in ordered_variants:
-                    refs.extend(variant.mro)
-                result = tuple(dict.fromkeys(refs))
+                if len(variants) == 1:
+                    result = next(iter(variants)).mro
+                else:
+                    ordered_variants = sorted(variants, key=self.variant_sort_key)
+                    refs = []
+                    for variant in ordered_variants:
+                        refs.extend(variant.mro)
+                    result = tuple(dict.fromkeys(refs))
                 self._user_mro_cache[target] = result
                 return result
             hierarchy = self._state.class_hierarchy
@@ -247,13 +268,9 @@ class TypeUniverse:
         if type_ref.kind is TypeRefKind.USER and isinstance(type_ref.target, ClassObject):
             variants = self._state.classes.variants(type_ref.target)
             if variants:
-                ordered_variants = sorted(
-                    variants,
-                    key=lambda v: (
-                        tuple(stable_token(r) for r in v.mro),
-                        stable_token(v.metaclass),
-                    ),
-                )
+                if len(variants) == 1:
+                    return (next(iter(variants)).metaclass,)
+                ordered_variants = sorted(variants, key=self.variant_sort_key)
                 return tuple(dict.fromkeys(v.metaclass for v in ordered_variants))
             return self._state.classes.metaclass_refs_for_class(type_ref.target, seen)
         if type_ref.kind is TypeRefKind.BUILTIN:

@@ -89,6 +89,8 @@ _TRUNCATED_CTX_CACHE: Dict[type, Any] = {}
 _SUMMARY_CTX_CACHE: Dict[Any, Any] = {}
 _CONTEXT_CLASSES = None
 _NO_SITE_VALUE = object()
+_OBJECT_SETATTR = object.__setattr__
+_ACTIVE_POLICY_GET = active_policy.get
 
 
 def _get_compare_fields(cls: type) -> Tuple[str, ...]:
@@ -335,11 +337,11 @@ class AbstractObject:
     _cached_identity: Tuple[Any, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        policy = active_policy.get()
+        policy = _ACTIVE_POLICY_GET()
         if policy is not None:
             context, site = policy.identity(self)
-            object.__setattr__(self, "context", context)
-            object.__setattr__(self, "alloc_site", site)
+            _OBJECT_SETATTR(self, "context", context)
+            _OBJECT_SETATTR(self, "alloc_site", site)
         # Include subclass identity (receiver, defining scope, class, etc.).
         # Rehashing that immutable tree at every PFG/dependency lookup is
         # particularly costly for nested bound methods and suspended objects.
@@ -348,8 +350,8 @@ class AbstractObject:
         if compare_fields is None:
             compare_fields = _get_compare_fields(cls)
         identity = tuple(getattr(self, name) for name in compare_fields)
-        object.__setattr__(self, "_cached_identity", identity)
-        object.__setattr__(self, "_cached_hash", hash(identity))
+        _OBJECT_SETATTR(self, "_cached_identity", identity)
+        _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
 
     def __hash__(self) -> int:
         return self._cached_hash
@@ -397,6 +399,14 @@ class FunctionObject(AbstractObject):
     container_scope: "Scope"
     ir: "IRScopeGraph"
 
+    def __post_init__(self) -> None:
+        if type(self) is FunctionObject:
+            identity = (self.context, self.alloc_site, self.container_scope, self.ir)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
     def __str__(self) -> str:
         qualname = self.ir.get_qualname() if hasattr(self.ir, "get_qualname") else ""
         if qualname:
@@ -413,6 +423,22 @@ class MethodObject(FunctionObject):
     class_obj: "ClassObject"
     instance_obj: Optional["InstanceObject"]
     defining_class: Optional["ClassObject"] = None
+
+    def __post_init__(self) -> None:
+        if type(self) is MethodObject:
+            identity = (
+                self.context,
+                self.alloc_site,
+                self.container_scope,
+                self.ir,
+                self.class_obj,
+                self.instance_obj,
+                self.defining_class,
+            )
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
     def __str__(self) -> str:
         qualname = self.ir.get_qualname() if hasattr(self.ir, "get_qualname") else ""
@@ -465,6 +491,23 @@ class ClassObject(AbstractObject):
     class_keyword_variables: Tuple[Tuple[Optional[str], "Variable"], ...] = ()
     effective_base_variables: Tuple["Variable", ...] = ()
 
+    def __post_init__(self) -> None:
+        if type(self) is ClassObject:
+            identity = (
+                self.context,
+                self.alloc_site,
+                self.container_scope,
+                self.ir,
+                self.base_variables,
+                self.metaclass_variables,
+                self.class_keyword_variables,
+                self.effective_base_variables,
+            )
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
 
 @dataclass(frozen=True, eq=False)
 class ModuleObject(AbstractObject):
@@ -473,6 +516,14 @@ class ModuleObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     ir: "IRModule"
+
+    def __post_init__(self) -> None:
+        if type(self) is ModuleObject:
+            identity = (self.context, self.alloc_site, self.ir)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
 
 #: Maximum access-path depth retained for an unresolved native object.
@@ -541,6 +592,24 @@ class NativeObject(AbstractObject):
 
     access_path: str
 
+    def __post_init__(self) -> None:
+        cls = type(self)
+        if cls is NativeObject or cls is NativeModuleObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site, self.access_path)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
     def child(self, field: str) -> "NativeObject":
         path = f"{self.access_path}.{field}" if field else self.access_path
         path = canonicalize_native_access_path(path)
@@ -572,6 +641,23 @@ class InstanceObject(AbstractObject):
 
     class_obj: "ClassObject"
 
+    def __post_init__(self) -> None:
+        if type(self) is InstanceObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site, self.class_obj)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
     def __str__(self) -> str:
         cls_ir = getattr(self.class_obj, "ir", None)
         cls_name = getattr(cls_ir, "get_qualname", lambda: None)() or getattr(cls_ir, "name", None)
@@ -587,6 +673,14 @@ class ConstantObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     value: Union[str, int, float, bool]
+
+    def __post_init__(self) -> None:
+        if type(self) is ConstantObject:
+            identity = (self.context, self.alloc_site, self.value)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
 
 @dataclass(frozen=True, eq=False)
@@ -612,6 +706,24 @@ class ListObject(AbstractObject):
 
     __hash__ = AbstractObject.__hash__
 
+    def __post_init__(self) -> None:
+        cls = type(self)
+        if cls is ListObject or cls is ByteArrayObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
 
 @dataclass(frozen=True, eq=False)
 class ByteArrayObject(ListObject):
@@ -626,6 +738,23 @@ class TupleObject(AbstractObject):
 
     __hash__ = AbstractObject.__hash__
 
+    def __post_init__(self) -> None:
+        if type(self) is TupleObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
 
 @dataclass(frozen=True, eq=False)
 class DictObject(AbstractObject):
@@ -633,12 +762,47 @@ class DictObject(AbstractObject):
 
     __hash__ = AbstractObject.__hash__
 
+    def __post_init__(self) -> None:
+        if type(self) is DictObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
 
 @dataclass(frozen=True, eq=False)
 class SetObject(AbstractObject):
     """Set object with elements tracked via elem() field."""
 
     __hash__ = AbstractObject.__hash__
+
+    def __post_init__(self) -> None:
+        cls = type(self)
+        if cls is SetObject or cls is FrozenSetObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
 
 @dataclass(frozen=True, eq=False)
@@ -660,6 +824,14 @@ class BuiltinClassObject(AbstractObject):
 
     builtin_name: str  # Name of the builtin (e.g., "list", "dict", "str")
 
+    def __post_init__(self) -> None:
+        if type(self) is BuiltinClassObject:
+            identity = (self.context, self.alloc_site, self.builtin_name)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
     def __str__(self) -> str:
         return f"<builtin_class '{self.builtin_name}' at {self.alloc_site}>"
 
@@ -674,6 +846,23 @@ class BuiltinInstanceObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     builtin_type: str  # Type name (e.g., "list", "dict", "str")
+
+    def __post_init__(self) -> None:
+        if type(self) is BuiltinInstanceObject:
+            policy = _ACTIVE_POLICY_GET()
+            context = self.context
+            site = self.alloc_site
+            if policy is not None:
+                context, site = policy.identity(self)
+                if context is not self.context:
+                    _OBJECT_SETATTR(self, "context", context)
+                if site is not self.alloc_site:
+                    _OBJECT_SETATTR(self, "alloc_site", site)
+            identity = (context, site, self.builtin_type)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
     def __str__(self) -> str:
         return f"<builtin_instance of '{self.builtin_type}' at {self.alloc_site}>"
@@ -694,6 +883,20 @@ class BuiltinMethodObject(AbstractObject):
         None  # The variable holding the receiver (for constraint generation)
     )
 
+    def __post_init__(self) -> None:
+        if type(self) is BuiltinMethodObject:
+            identity = (
+                self.context,
+                self.alloc_site,
+                self.method_name,
+                self.receiver,
+                self.receiver_var,
+            )
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
+
     def __str__(self) -> str:
         return f"<builtin_method '{self.method_name}' of {self.receiver}>"
 
@@ -708,6 +911,14 @@ class BuiltinFunctionObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     function_name: str  # Function name (e.g., "len", "iter", "sorted")
+
+    def __post_init__(self) -> None:
+        if type(self) is BuiltinFunctionObject:
+            identity = (self.context, self.alloc_site, self.function_name)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
     def __str__(self) -> str:
         return f"<builtin_function '{self.function_name}'>"
@@ -725,6 +936,14 @@ class DictViewObject(AbstractObject):
     __hash__ = AbstractObject.__hash__
 
     instance: "InstanceObject | ClassObject | FunctionObject"
+
+    def __post_init__(self) -> None:
+        if type(self) is DictViewObject:
+            identity = (self.context, self.alloc_site, self.instance)
+            _OBJECT_SETATTR(self, "_cached_identity", identity)
+            _OBJECT_SETATTR(self, "_cached_hash", hash(identity))
+        else:
+            super().__post_init__()
 
     def __str__(self) -> str:
         return f"<__dict__ of {self.instance}>"

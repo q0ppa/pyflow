@@ -1098,12 +1098,32 @@ def collect_statistics(
     escape_metrics = _evaluate_escape(result, exclude_stubs=exclude_stubs)
 
     stats = result.statistics()
+    raw_modules = stats.get("modules")
+    if raw_modules is not None:
+        modules_resolved = int(raw_modules or 0)
+    else:
+        state = result.state
+        scope_manager = getattr(state, "_scope_manager", None)
+        module_graph = (
+            getattr(scope_manager, "module_graph", None) if scope_manager is not None else None
+        )
+        graph_nodes = getattr(module_graph, "nodes", None) if module_graph is not None else None
+        if graph_nodes:
+            modules_resolved = len(graph_nodes)
+        else:
+            modules_resolved = len(
+                {
+                    scope.module
+                    for scope in result.relations.reachable_contexts()
+                    if getattr(scope, "module", None) is not None
+                }
+            )
     return AnalysisStatistics(
         stop_reason=result.stop_reason,
         complete=result.complete,
         fixpoint_complete=result.fixpoint_complete,
         iterations=int(stats.get("iterations", 0) or 0),
-        modules_resolved=int(stats.get("modules", 0) or 0),
+        modules_resolved=modules_resolved,
         call_graph=cg_metrics,
         cast_safety=CastSafetyMetrics(
             attribute_safety=attr_metrics,

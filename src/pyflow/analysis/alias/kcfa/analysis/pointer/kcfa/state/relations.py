@@ -78,6 +78,7 @@ class RelationTable:
         self._subscribers: List[Callable[[Any], None]] = []
         self._track_history: bool = store._track_history if store is not None else True
         self._track_local: bool = store._track_local if store is not None else False
+        self.needs_write_tracking: bool = self._track_local or self._track_history
 
     @property
     def _in_external_hydrate(self) -> bool:
@@ -89,10 +90,12 @@ class RelationTable:
 
     def enable_history_tracking(self) -> None:
         self._track_history = True
+        self.needs_write_tracking = True
 
     def subscribe(self, callback: Callable[[Any], None]) -> None:
         if callback not in self._subscribers:
             self._subscribers.append(callback)
+            self.needs_write_tracking = True
 
     def notify_subscribers(self, delta: Any) -> None:
         if not self._subscribers or not delta:
@@ -714,12 +717,15 @@ class RelationSeq(list, RelationTable):
                 return False
             self._seen.add(item)
         list.append(self, item)
-        external = self._in_external_hydrate
-        if self._track_local and not external:
-            self._local_items.append(item)
-        self._bump_epoch()
-        if not external and self._subscribers:
-            self.notify_subscribers((item,))
+        if self._track_history or self._track_local or self._subscribers:
+            store = self._store
+            external = store is not None and store._in_external_hydrate > 0
+            if self._track_local and not external:
+                self._local_items.append(item)
+            if store is not None:
+                store._epoch += 1
+            if not external and self._subscribers:
+                self.notify_subscribers((item,))
         return True
 
     def append(self, item: Any) -> None:
@@ -727,20 +733,26 @@ class RelationSeq(list, RelationTable):
 
     def extend(self, iterable: Iterable[Any]) -> None:
         added: List[Any] = []
-        external = self._in_external_hydrate
+        track = self._track_history or self._track_local or bool(self._subscribers)
+        store = self._store
+        external = track and store is not None and store._in_external_hydrate > 0
         dedup = self.dedup
         seen = self._seen
+        track_local = self._track_local and not external
+        local_items = self._local_items
         for item in iterable:
             if dedup:
                 if item in seen:
                     continue
                 seen.add(item)
             list.append(self, item)
-            if self._track_local and not external:
-                self._local_items.append(item)
-            added.append(item)
+            if track_local:
+                local_items.append(item)
+            if track:
+                added.append(item)
         if added:
-            self._bump_epoch()
+            if store is not None:
+                store._epoch += 1
             if not external and self._subscribers:
                 self.notify_subscribers(tuple(added))
 
@@ -810,14 +822,11 @@ class PointsToRelation(RelationTable):
         self._dirty_local_keys: Set[Any] = set()
         self._hydrated: Dict[Any, "PointsToSet"] = {}
 
-    @property
-    def needs_write_tracking(self) -> bool:
-        return self._track_local or self._track_history or bool(self._subscribers)
-
     def enable_history_tracking(self) -> None:
         if self._track_history:
             return
         self._track_history = True
+        self.needs_write_tracking = True
         if not self._journal and self.data:
             for key, pts in self.data.items():
                 if not pts.is_empty():
@@ -859,21 +868,43 @@ class PointsToRelation(RelationTable):
 
     def iter_local_deltas(self, empty_pts: "PointsToSet") -> List[Tuple[Any, "PointsToSet"]]:
         """Yield ``(key, delta_pts)`` for locally modified keys minus hydrated baseline."""
-        if not self._dirty_local_keys:
+        dirty = self._dirty_local_keys
+        if not dirty:
             return []
-        env = self.data
+        env_get = self.data.get
         hydrated = self._hydrated
         deltas: List[Tuple[Any, "PointsToSet"]] = []
-        for key in self._dirty_local_keys:
-            pts = env.get(key)
+        deltas_append = deltas.append
+        if not hydrated:
+            for key in dirty:
+                pts = env_get(key)
+                if pts is not None and (
+                    pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask
+                ):
+                    deltas_append((key, pts))
+            return deltas
+        hyd_get = hydrated.get
+        for key in dirty:
+            pts = env_get(key)
             if pts is None:
                 continue
-            prev_pts = hydrated.get(key, empty_pts)
+            prev_pts = hyd_get(key)
+            if prev_pts is None:
+                if pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask:
+                    deltas_append((key, pts))
+                continue
             if pts is prev_pts:
                 continue
-            delta = pts if prev_pts is empty_pts else (pts - prev_pts)
+            if pts.arena is prev_pts.arena:
+                om = pts.objs_mask & ~prev_pts.objs_mask
+                cm = pts.classmethods_mask & ~prev_pts.classmethods_mask
+                im = pts.instancemethods_mask & ~prev_pts.instancemethods_mask
+                if om or cm or im:
+                    deltas_append((key, type(pts)(om, cm, im, pts.arena)))
+                continue
+            delta = pts - prev_pts
             if not delta.is_empty():
-                deltas.append((key, delta))
+                deltas_append((key, delta))
         return deltas
 
     def snapshot_since(self, cursor: int) -> Tuple[Dict[Any, "PointsToSet"], int]:
@@ -957,6 +988,7 @@ class FactStore:
             table.enable_history_tracking()
         if self._track_local:
             table._track_local = True
+            table.needs_write_tracking = True
         return table
 
     def __getitem__(self, name: str) -> RelationTable:

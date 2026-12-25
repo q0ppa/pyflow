@@ -197,10 +197,20 @@ def _check_propagation(result, check, skipped):
         if edge.kind != PointerFlowKind.NORMAL or not isinstance(edge.target, NormalNode):
             expected = graph.flow_through_edge(edge, expected.rebase(scratch))
         contains("pfg_closure", expected, edge.target)
+    arg_names_cache = {}
     for row in rel.argument_bindings():
-        check(
-            "formal", row.formal.content.name in row.formal.scope.stmt.get_arg_names(), row.formal
-        )
+        stmt = row.formal.scope.stmt
+        arg_names = arg_names_cache.get(stmt)
+        if arg_names is None:
+            arg_names = stmt.get_arg_names()
+            func_meta = getattr(stmt, "func_meta", None)
+            if func_meta is not None:
+                # Generator expressions and comprehensions bind synthetic
+                # parameters (e.g. ``.0``) in ``func_meta.params`` rather than
+                # ``lexical.arg_names``.
+                arg_names = arg_names | {param.name for param in func_meta.params}
+            arg_names_cache[stmt] = arg_names
+        check("formal", row.formal.content.name in arg_names, row.formal)
         contains("argument", points(row.source), row.destination)
     for row in rel.return_flows():
         contains("return", points(row.source), row.target)
