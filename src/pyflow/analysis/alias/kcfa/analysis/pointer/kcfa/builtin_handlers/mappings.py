@@ -29,6 +29,7 @@ from ..object import (
     DictObject,
     DictViewObject,
     InstanceObject,
+    ListObject,
     TupleObject,
 )
 from ..points_to_set import PointsToSet
@@ -46,6 +47,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
+_MAPPING_CONST_KEY_TYPES = (
+    str,
+    bytes,
+    int,
+    float,
+    bool,
+    complex,
+    type(None),
+    type(Ellipsis),
+)
 
 
 class _MappingBuiltinsMixin:
@@ -60,8 +71,19 @@ class _MappingBuiltinsMixin:
         if not call.target:
             return constraints
 
-        alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
-        constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
+        if self._solver is not None:
+            dict_obj = DictObject(
+                context,
+                AllocSite(stmt=call.stmt, kind=AllocKind.DICT, positions_complete=True),
+            )
+            self.state._precise_container_objects.add(dict_obj)
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(dict_obj, arena=self.state.arena)
+            )
+        else:
+            alloc_site = AllocSite(stmt=call.stmt, kind=AllocKind.DICT)
+            constraints.append(AllocConstraint(target=call.target, alloc_site=alloc_site))
         constraints.extend(self.populate_dict_from_call_args(scope, context, call, call.target))
         return constraints
 
@@ -83,6 +105,25 @@ class _MappingBuiltinsMixin:
 
         for kw_idx, (kw_name, kw_var) in enumerate(call.kwargs):
             if kw_name is None:
+                if self._solver is not None:
+                    self._sync_dict_source_into_target(
+                        scope,
+                        context,
+                        call,
+                        kw_var,
+                        target_var,
+                        tag=f"dict-ctor-dstar-{kw_idx}",
+                        copy_dict_subclass=True,
+                    )
+                    self._install_custom_mapping_watcher(
+                        scope,
+                        context,
+                        call,
+                        kw_var,
+                        target_var=target_var,
+                        tag=f"dict-ctor-dstar-{kw_idx}",
+                    )
+                    continue
                 expanded_elem_var = self._make_temp_var(f"dict_ctor_kwargs_elem_{kw_idx}", call)
                 expanded_keys = self._make_temp_var(f"dict_ctor_kwargs_keys_{kw_idx}", call)
                 constraints.extend(
@@ -112,15 +153,6 @@ class _MappingBuiltinsMixin:
                         source=expanded_elem_var,
                     )
                 )
-                if self._solver is not None:
-                    self._install_custom_mapping_watcher(
-                        scope,
-                        context,
-                        call,
-                        kw_var,
-                        target_var=target_var,
-                        tag=f"dict-ctor-dstar-{kw_idx}",
-                    )
                 continue
 
             kw_key = self._make_temp_var(f"dict_ctor_key_{kw_idx}", call)
@@ -280,33 +312,75 @@ class _MappingBuiltinsMixin:
         key_ctx = self.state.get_variable(scope, context, key_var)
         val_ctx = self.state.get_variable(scope, context, val_var)
         target_ctx = self.state.get_variable(scope, context, target_var)
-        wired_view_keys: Set[Tuple[object, object]] = set()
+        seen_keys: Set[Any] = set()
+        seen_str_keys: List[str] = []
+        seen_str_key_set: Set[str] = set()
+        seen_views: List[DictViewObject] = []
+        seen_view_set: Set[DictViewObject] = set()
+        last_key_pts: Optional[PointsToSet] = None
+        last_target_pts: Optional[PointsToSet] = None
+
+        def _wire_view_key(dst_obj: DictViewObject, kv: str) -> None:
+            dst_af = self.state.raw_field(scope, context, dst_obj.instance, attr(kv))
+            self.state._add_var_points_flow(val_ctx, dst_af)
+            if not is_dunder_name(kv):
+                self.state.register_named_attr_writer(dst_obj.instance, dst_af)
 
         def emit_keyed() -> None:
-            for key_obj in self.state.get_points_to(key_ctx):
+            nonlocal last_key_pts, last_target_pts
+            key_pts = self.state.get_points_to(key_ctx)
+            target_pts = self.state.get_points_to(target_ctx)
+            if key_pts == last_key_pts and target_pts == last_target_pts:
+                return
+            key_delta = (
+                key_pts - last_key_pts
+                if last_key_pts is not None and key_pts.arena is last_key_pts.arena
+                else key_pts
+            )
+            target_delta = (
+                target_pts - last_target_pts
+                if last_target_pts is not None and target_pts.arena is last_target_pts.arena
+                else target_pts
+            )
+            last_key_pts = key_pts
+            last_target_pts = target_pts
+
+            new_str_keys: List[str] = []
+            for key_obj in key_delta:
                 if not isinstance(key_obj, ConstantObject):
                     continue
                 kv = key_obj.value
-                if isinstance(kv, bool) or not isinstance(kv, (str, int)):
+                if not isinstance(kv, _MAPPING_CONST_KEY_TYPES):
                     continue
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=target_var, field=key(kv), source=val_var),
-                )
-                if isinstance(kv, str):
-                    for dst_obj in self.state.get_points_to(target_ctx):
-                        if isinstance(dst_obj, DictViewObject):
-                            edge_id = (dst_obj, kv)
-                            if edge_id in wired_view_keys:
-                                continue
-                            wired_view_keys.add(edge_id)
-                            dst_af = self.state.raw_field(
-                                scope, context, dst_obj.instance, attr(kv)
-                            )
-                            self.state._add_var_points_flow(val_ctx, dst_af)
-                            if not is_dunder_name(kv):
-                                self.state.register_named_attr_writer(dst_obj.instance, dst_af)
+                if kv not in seen_keys:
+                    seen_keys.add(kv)
+                    solver.add_constraint(
+                        scope,
+                        context,
+                        StoreConstraint(base=target_var, field=key(kv), source=val_var),
+                    )
+                if isinstance(kv, str) and kv not in seen_str_key_set:
+                    seen_str_key_set.add(kv)
+                    new_str_keys.append(kv)
+
+            new_views: List[DictViewObject] = []
+            for dst_obj in target_delta:
+                if isinstance(dst_obj, DictViewObject) and dst_obj not in seen_view_set:
+                    seen_view_set.add(dst_obj)
+                    new_views.append(dst_obj)
+
+            if new_str_keys and seen_views:
+                for kv in new_str_keys:
+                    for dst_obj in seen_views:
+                        _wire_view_key(dst_obj, kv)
+            if new_views:
+                seen_str_keys.extend(new_str_keys)
+                for kv in seen_str_keys:
+                    for dst_obj in new_views:
+                        _wire_view_key(dst_obj, kv)
+                seen_views.extend(new_views)
+            elif new_str_keys:
+                seen_str_keys.extend(new_str_keys)
 
         self.state.dependencies.subscribe(
             ("cmap-dict-key", install_key), (key_ctx, target_ctx), emit_keyed, run_initial=True
@@ -323,25 +397,25 @@ class _MappingBuiltinsMixin:
         tag: str,
     ) -> None:
         """Watch ``source_var`` and populate ``target_var`` if it holds a custom mapping."""
+        src_ctx = self.state.get_variable(scope, context, source_var)
+        installed = False
 
-        def sync() -> None:
-            src_ctx = self.state.get_variable(scope, context, source_var)
-            for obj in self.state.get_points_to(src_ctx):
-                if (
-                    isinstance(obj, InstanceObject)
-                    and self.state.builtin_base_name(obj.class_obj) != "dict"
-                ):
-                    self._install_custom_mapping_into_dict(
-                        scope, context, call, source_var, target_var=target_var, tag=tag
-                    )
-                    return
+        def on_obj(obj: "AbstractObject") -> None:
+            nonlocal installed
+            if installed:
+                return
+            if self.state.builtin_base_name(obj.class_obj) != "dict":
+                installed = True
+                self._install_custom_mapping_into_dict(
+                    scope, context, call, source_var, target_var=target_var, tag=tag
+                )
 
-        self._defer_on_source(
+        self.state.on_each_object(
             ("cmap-watcher", tag, scope, context, call, target_var, source_var),
-            scope,
-            context,
-            source_var,
-            sync,
+            src_ctx,
+            on_obj,
+            obj_types=InstanceObject,
+            immediate=True,
         )
 
     def _populate_dict_from_iterable(
@@ -372,67 +446,46 @@ class _MappingBuiltinsMixin:
                 StoreConstraint(base=dst_var, field=elem_only(), source=elem_var),
             ]
 
-        def is_dict_like(obj) -> bool:
-            return isinstance(obj, (DictObject, DictViewObject)) or (
-                isinstance(obj, InstanceObject)
-                and self.state.builtin_base_name(obj.class_obj) == "dict"
+        dict_like_installed = False
+        custom_map_installed = False
+        pair_unpack_installed = False
+        source_ctx = self.state.get_variable(scope, context, source_var)
+        last_pts: Optional[PointsToSet] = None
+        pending_instances: List[InstanceObject] = []
+
+        def _install_dict_sync() -> None:
+            nonlocal dict_like_installed
+            if dict_like_installed:
+                return
+            dict_like_installed = True
+            self._sync_dict_source_into_target(
+                scope,
+                context,
+                call,
+                source_var,
+                dst_var,
+                tag="dict-ctor-dict",
+                copy_dict_subclass=True,
             )
 
-        dict_like_installed = False
-
-        def emit() -> None:
-            nonlocal dict_like_installed
-            source_ctx = self.state.get_variable(scope, context, source_var)
-            points = self.state.get_points_to(source_ctx)
-            if not points:
-                return
-            if not dict_like_installed and any(is_dict_like(obj) for obj in points):
-                dict_like_installed = True
-                for field, suffix in ((dict_keys(), "key"), (elem(), "value")):
-                    tmp_var = self._make_temp_var(f"dict_ctor_{suffix}", call)
-                    solver.add_constraint(
+        def _check_instance(obj: InstanceObject) -> None:
+            nonlocal custom_map_installed, pair_unpack_installed
+            is_dict_sub = self.state.builtin_base_name(obj.class_obj) == "dict"
+            if is_dict_sub:
+                _install_dict_sync()
+            if self._instance_has_mapping_keys(obj):
+                if not custom_map_installed:
+                    custom_map_installed = True
+                    self._install_custom_mapping_into_dict(
                         scope,
                         context,
-                        LoadConstraint(base=source_var, field=field, target=tmp_var),
+                        call,
+                        source_var,
+                        target_var=dst_var,
+                        tag="dict-ctor-cmap",
                     )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        StoreConstraint(base=dst_var, field=field, source=tmp_var),
-                    )
-                    if suffix == "value":
-                        solver.add_constraint(
-                            scope,
-                            context,
-                            StoreConstraint(base=dst_var, field=elem_only(), source=tmp_var),
-                        )
-            has_custom_map = False
-            has_pair_source = False
-            for obj in points:
-                if is_dict_like(obj):
-                    continue
-                if isinstance(obj, InstanceObject):
-                    if isinstance(getattr(obj, "class_obj", None), ClassObject):
-                        self.state.dependencies.subscribe(
-                            ("dict-ctor-cls", scope, context, call, dst_var, obj.class_obj),
-                            (("class-variants", obj.class_obj),),
-                            emit,
-                            run_initial=False,
-                        )
-                    if self._instance_has_mapping_keys(obj):
-                        has_custom_map = True
-                        continue
-                has_pair_source = True
-            if has_custom_map:
-                self._install_custom_mapping_into_dict(
-                    scope,
-                    context,
-                    call,
-                    source_var,
-                    target_var=dst_var,
-                    tag="dict-ctor-cmap",
-                )
-            if has_pair_source:
+            elif not is_dict_sub and not pair_unpack_installed:
+                pair_unpack_installed = True
                 self._install_pair_unpacking(
                     scope,
                     context,
@@ -440,6 +493,46 @@ class _MappingBuiltinsMixin:
                     source_var,
                     target_var=dst_var,
                 )
+
+        def _recheck_instances() -> None:
+            for inst in list(pending_instances):
+                _check_instance(inst)
+
+        def emit() -> None:
+            nonlocal last_pts, pair_unpack_installed
+            points = self.state.get_points_to(source_ctx)
+            if not points or points == last_pts:
+                return
+            delta = (
+                points - last_pts
+                if last_pts is not None and points.arena is last_pts.arena
+                else points
+            )
+            last_pts = points
+            for obj in delta:
+                if isinstance(obj, (DictObject, DictViewObject)):
+                    _install_dict_sync()
+                    continue
+                if isinstance(obj, InstanceObject):
+                    pending_instances.append(obj)
+                    if isinstance(getattr(obj, "class_obj", None), ClassObject):
+                        self.state.dependencies.subscribe(
+                            ("dict-ctor-cls", scope, context, call, dst_var, obj.class_obj),
+                            (("class-variants", obj.class_obj),),
+                            _recheck_instances,
+                            run_initial=False,
+                        )
+                    _check_instance(obj)
+                    continue
+                if not pair_unpack_installed:
+                    pair_unpack_installed = True
+                    self._install_pair_unpacking(
+                        scope,
+                        context,
+                        call,
+                        source_var,
+                        target_var=dst_var,
+                    )
 
         self._defer_on_source(
             ("dict-ctor-source", scope, context, call, dst_var), scope, context, source_var, emit
@@ -467,12 +560,33 @@ class _MappingBuiltinsMixin:
         # ``dict(xs)`` / ``d.update(xs)`` iterates ``xs`` and unpacks each
         # element, so unwrap one level before reading positions 0 and 1.
         suffix = stable_token(install_key)
+        pair_src_var = self._make_temp_var(f"dict_pair_src_{suffix}", call)
+        pair_src_ctx = self.state.get_variable(scope, context, pair_src_var)
+        src_ctx = self.state.get_variable(scope, context, source_var)
+
+        def on_pair_src(obj: "AbstractObject") -> None:
+            if isinstance(obj, (DictObject, DictViewObject)):
+                return
+            solver.handle_new_points_to(
+                pair_src_ctx,
+                scope,
+                PointsToSet.singleton(obj, arena=self.state.arena),
+            )
+
+        self.state.on_each_object(
+            ("dict-pair-src", install_key),
+            src_ctx,
+            on_pair_src,
+            immediate=True,
+        )
+
         pair_var = self._make_temp_var(f"dict_pair_{suffix}", call)
         key_var = self._make_temp_var(f"dict_pair_key_{suffix}", call)
         val_var = self._make_temp_var(f"dict_pair_value_{suffix}", call)
-        solver.add_constraint(
-            scope, context, LoadConstraint(base=source_var, field=elem(), target=pair_var)
-        )
+        for sub_c in self._emit_iterable_elem_reads(
+            scope, context, call, pair_src_var, pair_var, f"dict_pair_{suffix}"
+        ):
+            solver.add_constraint(scope, context, sub_c)
         solver.add_constraint(
             scope, context, LoadConstraint(base=pair_var, field=key(0), target=key_var)
         )
@@ -482,6 +596,45 @@ class _MappingBuiltinsMixin:
         solver.add_constraint(
             scope, context, LoadConstraint(base=pair_var, field=elem_only(), target=val_var)
         )
+
+        pair_ctx = self.state.get_variable(scope, context, pair_var)
+        custom_pair_var = self._make_temp_var(f"dict_pair_custom_{suffix}", call)
+        custom_pair_ctx = self.state.get_variable(scope, context, custom_pair_var)
+        pair_item_var = self._make_temp_var(f"dict_pair_item_{suffix}", call)
+        custom_pair_installed = False
+
+        def on_pair_obj(pair_obj: "AbstractObject") -> None:
+            nonlocal custom_pair_installed
+            if (
+                isinstance(pair_obj, (ListObject, TupleObject))
+                and pair_obj in self.state._precise_container_objects
+            ):
+                return
+            solver.handle_new_points_to(
+                custom_pair_ctx,
+                scope,
+                PointsToSet.singleton(pair_obj, arena=self.state.arena),
+            )
+            if not custom_pair_installed:
+                custom_pair_installed = True
+                for sub_c in self._emit_iterable_elem_reads(
+                    scope, context, call, custom_pair_var, pair_item_var, f"dict_pair_item_{suffix}"
+                ):
+                    solver.add_constraint(scope, context, sub_c)
+                solver.add_constraint(
+                    scope, context, CopyConstraint(source=pair_item_var, target=key_var)
+                )
+                solver.add_constraint(
+                    scope, context, CopyConstraint(source=pair_item_var, target=val_var)
+                )
+
+        self.state.on_each_object(
+            ("dict-pair-custom", install_key),
+            pair_ctx,
+            on_pair_obj,
+            immediate=True,
+        )
+
         solver.add_constraint(
             scope, context, StoreConstraint(base=target_var, field=elem(), source=val_var)
         )
@@ -493,22 +646,28 @@ class _MappingBuiltinsMixin:
         )
 
         key_ctx = self.state.get_variable(scope, context, key_var)
+        seen_keys: Set[Any] = set()
 
-        def emit_keyed() -> None:
-            for key_obj in self.state.get_points_to(key_ctx):
-                if not isinstance(key_obj, ConstantObject):
-                    continue
-                value = key_obj.value
-                if isinstance(value, bool) or not isinstance(value, (str, int)):
-                    continue
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=target_var, field=key(value), source=val_var),
-                )
+        def on_key_obj(key_obj: "AbstractObject") -> None:
+            value = key_obj.value
+            if not isinstance(value, _MAPPING_CONST_KEY_TYPES):
+                return
+            if value in seen_keys:
+                return
+            seen_keys.add(value)
+            solver.add_constraint(
+                scope,
+                context,
+                StoreConstraint(base=target_var, field=key(value), source=val_var),
+            )
 
-        self.state.dependencies.subscribe(("dict-pair-key", install_key), (key_ctx,), emit_keyed)
-        emit_keyed()
+        self.state.on_each_object(
+            ("dict-pair-key", install_key),
+            key_ctx,
+            on_key_obj,
+            obj_types=ConstantObject,
+            immediate=True,
+        )
 
     def _handle_dict_get(
         self,
@@ -546,6 +705,282 @@ class _MappingBuiltinsMixin:
                 )
 
         return constraints
+
+    def _sync_dict_source_into_target(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        src_var: "Variable",
+        dst_var: "Variable",
+        *,
+        tag: str,
+        copy_dict_subclass: bool = False,
+    ) -> None:
+        """Copy mapping entries from ``src_var`` to ``dst_var``, preserving precise keys."""
+        install_key = ("sync-dict-src", tag, scope, context, call, dst_var, src_var)
+        if install_key in self._installed_iteration_helpers:
+            return
+        self._installed_iteration_helpers.add(install_key)
+        src_var_ctx = self.state.get_variable(scope, context, src_var)
+        dst_ctx = self.state.get_variable(scope, context, dst_var)
+        seen_src_list: List["AbstractObject"] = []
+        seen_src_set: Set["AbstractObject"] = set()
+        seen_dst_list: List["AbstractObject"] = []
+        seen_dst_set: Set["AbstractObject"] = set()
+        last_src_pts: Optional[PointsToSet] = None
+        last_dst_pts: Optional[PointsToSet] = None
+        seen_src_views: Dict[DictViewObject, "Ctx[Any]"] = {}
+        wired_keys: Set[Tuple[DictObject, object, object]] = set()
+        wired_unknown: Set[Tuple["AbstractObject", object]] = set()
+        wired_views: Set[Tuple[DictViewObject, object]] = set()
+        subscribed_view_unknown: Set[Tuple["AbstractObject", object]] = set()
+        subscribed_src_dicts: Set[DictObject] = set()
+
+        def _subscribe_src_dict(src_obj: DictObject) -> None:
+            if src_obj in subscribed_src_dicts:
+                return
+            subscribed_src_dicts.add(src_obj)
+            keys_field = self.state.raw_field(scope, context, src_obj, dict_keys())
+            seen_keys_list: List[Any] = []
+            seen_keys_set: Set[Any] = set()
+            seen_copy_dst_list: List["AbstractObject"] = []
+            seen_copy_dst_set: Set["AbstractObject"] = set()
+            last_k_pts: Optional[PointsToSet] = None
+            last_copy_dst_pts: Optional[PointsToSet] = None
+
+            def _wire_one_key(k_val: Any, dst_obj: "AbstractObject") -> None:
+                edge_id = (src_obj, dst_obj, k_val)
+                if edge_id in wired_keys:
+                    return
+                wired_keys.add(edge_id)
+                src_kf = self.state.raw_field(scope, context, src_obj, key(k_val))
+                if isinstance(dst_obj, DictViewObject):
+                    if isinstance(k_val, str):
+                        dst_af = self.state.raw_field(scope, context, dst_obj.instance, attr(k_val))
+                        self.state._add_var_points_flow(src_kf, dst_af)
+                        if not is_dunder_name(k_val):
+                            self.state.register_named_attr_writer(dst_obj.instance, dst_af)
+                else:
+                    dst_kf = self.state.raw_field(scope, context, dst_obj, key(k_val))
+                    self.state._add_var_points_flow(src_kf, dst_kf)
+                    self.state._add_var_points_flow(
+                        src_kf, self.state.raw_field(scope, context, dst_obj, elem())
+                    )
+
+            def copy_keys(k_ctx: "Ctx[Any]" = keys_field) -> None:
+                nonlocal last_k_pts, last_copy_dst_pts
+                k_pts = self.state.get_points_to(k_ctx)
+                d_pts = self.state.get_points_to(dst_ctx)
+                if k_pts == last_k_pts and d_pts == last_copy_dst_pts:
+                    return
+                k_delta = (
+                    k_pts - last_k_pts
+                    if last_k_pts is not None and k_pts.arena is last_k_pts.arena
+                    else k_pts
+                )
+                d_delta = (
+                    d_pts - last_copy_dst_pts
+                    if last_copy_dst_pts is not None and d_pts.arena is last_copy_dst_pts.arena
+                    else d_pts
+                )
+                last_k_pts = k_pts
+                last_copy_dst_pts = d_pts
+
+                new_keys: List[Any] = []
+                for k_obj in k_delta:
+                    if not isinstance(k_obj, ConstantObject):
+                        continue
+                    k_val = k_obj.value
+                    if not isinstance(k_val, _MAPPING_CONST_KEY_TYPES):
+                        continue
+                    if k_val not in seen_keys_set:
+                        seen_keys_set.add(k_val)
+                        new_keys.append(k_val)
+
+                new_dsts: List["AbstractObject"] = []
+                for dst_obj in d_delta:
+                    if dst_obj not in seen_copy_dst_set:
+                        seen_copy_dst_set.add(dst_obj)
+                        new_dsts.append(dst_obj)
+
+                if new_keys and seen_copy_dst_list:
+                    for k_val in new_keys:
+                        for dst_obj in seen_copy_dst_list:
+                            _wire_one_key(k_val, dst_obj)
+                if new_dsts:
+                    seen_keys_list.extend(new_keys)
+                    for k_val in seen_keys_list:
+                        for dst_obj in new_dsts:
+                            _wire_one_key(k_val, dst_obj)
+                    seen_copy_dst_list.extend(new_dsts)
+                elif new_keys:
+                    seen_keys_list.extend(new_keys)
+
+            self.state.dependencies.subscribe(
+                (f"{tag}-known-keys", scope, context, call, dst_var, src_obj),
+                (keys_field, dst_ctx),
+                copy_keys,
+                run_initial=True,
+            )
+
+        def _wire_pair(src_obj: "AbstractObject", dst_obj: "AbstractObject") -> None:
+            if isinstance(src_obj, DictViewObject):
+                view_pair = (src_obj, dst_obj)
+                if view_pair in wired_views:
+                    return
+                wired_views.add(view_pair)
+                val_ctx = seen_src_views.get(src_obj)
+                if val_ctx is None:
+                    val_var = self._make_temp_var(
+                        f"dict_sync_view_val_{stable_token((tag, src_obj))}",
+                        call,
+                    )
+                    val_ctx = self.state.get_variable(scope, context, val_var)
+                    seen_src_views[src_obj] = val_ctx
+                    inst = src_obj.instance
+                    self.state._add_var_points_flow(
+                        self.state.raw_field(scope, context, inst, elem()),
+                        val_ctx,
+                    )
+                    self.state._add_var_points_flow(
+                        self.state.raw_field(scope, context, inst, dynamic_attr()),
+                        val_ctx,
+                    )
+                    self.state.register_dynamic_attr_wildcard_reader(inst, val_ctx)
+                src_keys_ctx = self.state.raw_field(scope, context, src_obj.instance, dict_keys())
+                if isinstance(dst_obj, DictViewObject):
+                    dyn_field = self.state.activate_dynamic_attr_writer(
+                        scope, context, dst_obj.instance
+                    )
+                    self.state._add_var_points_flow(val_ctx, dyn_field)
+                    self.state._add_var_points_flow(
+                        src_keys_ctx,
+                        self.state.raw_field(scope, context, dst_obj.instance, dict_keys()),
+                    )
+                else:
+                    self.state._add_var_points_flow(
+                        src_keys_ctx,
+                        self.state.raw_field(scope, context, dst_obj, dict_keys()),
+                    )
+                    self.state._add_var_points_flow(
+                        val_ctx, self.state.raw_field(scope, context, dst_obj, elem())
+                    )
+                    self.state._add_var_points_flow(
+                        val_ctx, self.state.raw_field(scope, context, dst_obj, elem_only())
+                    )
+                return
+
+            if isinstance(src_obj, DictObject):
+                is_precise_src = src_obj in self.state._precise_container_objects
+                src_unk_field = elem_only() if is_precise_src else elem()
+            elif (
+                copy_dict_subclass
+                and isinstance(src_obj, InstanceObject)
+                and self.state.builtin_base_name(src_obj.class_obj) == "dict"
+            ):
+                src_unk_field = elem()
+            else:
+                return
+
+            src_unk_ctx = self.state.raw_field(scope, context, src_obj, src_unk_field)
+            src_keys_ctx = self.state.raw_field(scope, context, src_obj, dict_keys())
+            pair = (src_obj, dst_obj)
+            if isinstance(dst_obj, DictViewObject):
+                if pair in subscribed_view_unknown:
+                    return
+                subscribed_view_unknown.add(pair)
+
+                def sync_view_dynamic(
+                    s_unk: "Ctx[Any]" = src_unk_ctx,
+                    inst: "AbstractObject" = dst_obj.instance,
+                ) -> None:
+                    dyn_field = self.state.activate_dynamic_attr_writer(scope, context, inst)
+                    self.state._add_var_points_flow(s_unk, dyn_field)
+
+                self.state.dependencies.subscribe_once_nonempty(
+                    (f"{tag}-view-dyn", scope, context, call, dst_var, src_obj, dst_obj),
+                    (src_unk_ctx,),
+                    sync_view_dynamic,
+                    already_nonempty=not self.state.get_points_to(src_unk_ctx).is_empty(),
+                )
+            else:
+                if pair in wired_unknown:
+                    return
+                wired_unknown.add(pair)
+                self.state._add_var_points_flow(
+                    src_keys_ctx,
+                    self.state.raw_field(scope, context, dst_obj, dict_keys()),
+                )
+                self.state._add_var_points_flow(
+                    src_unk_ctx,
+                    self.state.raw_field(scope, context, dst_obj, elem()),
+                )
+                self.state._add_var_points_flow(
+                    src_unk_ctx,
+                    self.state.raw_field(scope, context, dst_obj, elem_only()),
+                )
+
+        def sync_known_keys() -> None:
+            nonlocal last_src_pts, last_dst_pts
+            src_pts = self.state.get_points_to(src_var_ctx)
+            dst_pts = self.state.get_points_to(dst_ctx)
+            if src_pts == last_src_pts and dst_pts == last_dst_pts:
+                return
+            src_delta = (
+                src_pts - last_src_pts
+                if last_src_pts is not None and src_pts.arena is last_src_pts.arena
+                else src_pts
+            )
+            dst_delta = (
+                dst_pts - last_dst_pts
+                if last_dst_pts is not None and dst_pts.arena is last_dst_pts.arena
+                else dst_pts
+            )
+            last_src_pts = src_pts
+            last_dst_pts = dst_pts
+
+            new_srcs: List["AbstractObject"] = []
+            for src_obj in src_delta:
+                if src_obj in seen_src_set:
+                    continue
+                if isinstance(src_obj, DictObject):
+                    seen_src_set.add(src_obj)
+                    _subscribe_src_dict(src_obj)
+                    new_srcs.append(src_obj)
+                elif isinstance(src_obj, DictViewObject) or (
+                    copy_dict_subclass
+                    and isinstance(src_obj, InstanceObject)
+                    and self.state.builtin_base_name(src_obj.class_obj) == "dict"
+                ):
+                    seen_src_set.add(src_obj)
+                    new_srcs.append(src_obj)
+
+            new_dsts: List["AbstractObject"] = []
+            for dst_obj in dst_delta:
+                if dst_obj not in seen_dst_set:
+                    seen_dst_set.add(dst_obj)
+                    new_dsts.append(dst_obj)
+
+            if new_srcs and seen_dst_list:
+                for src_obj in new_srcs:
+                    for dst_obj in seen_dst_list:
+                        _wire_pair(src_obj, dst_obj)
+            if new_dsts:
+                seen_src_list.extend(new_srcs)
+                for src_obj in seen_src_list:
+                    for dst_obj in new_dsts:
+                        _wire_pair(src_obj, dst_obj)
+                seen_dst_list.extend(new_dsts)
+            elif new_srcs:
+                seen_src_list.extend(new_srcs)
+
+        self.state.dependencies.subscribe(
+            (f"{tag}-known-key-sources", scope, context, call, dst_var),
+            (src_var_ctx, dst_ctx),
+            sync_known_keys,
+            run_initial=True,
+        )
 
     def _handle_dict_update(
         self,
@@ -590,277 +1025,106 @@ class _MappingBuiltinsMixin:
                     )
             else:
                 recv_ctx = self.state.get_variable(scope, context, recv_var)
-                wired_kwargs: Set[Tuple[object, str]] = set()
 
-                def sync_named_kwargs() -> None:
-                    for dst_obj in self.state.get_points_to(recv_ctx):
-                        for kw_name, kw_arg in named_kwargs:
-                            kw_edge = (dst_obj, kw_name)
-                            if kw_edge in wired_kwargs:
-                                continue
-                            arg_ctx = self.state.get_variable(scope, context, kw_arg)
-                            if isinstance(dst_obj, DictViewObject):
-                                wired_kwargs.add(kw_edge)
-                                dst_af = self.state.raw_field(
-                                    scope, context, dst_obj.instance, attr(kw_name)
+                def on_named_kw_dst(dst_obj: "AbstractObject") -> None:
+                    for kw_name, kw_arg in named_kwargs:
+                        arg_ctx = self.state.get_variable(scope, context, kw_arg)
+                        if isinstance(dst_obj, DictViewObject):
+                            dst_af = self.state.raw_field(
+                                scope, context, dst_obj.instance, attr(kw_name)
+                            )
+                            self.state._add_var_points_flow(arg_ctx, dst_af)
+                            if not is_dunder_name(kw_name):
+                                self.state.register_named_attr_writer(dst_obj.instance, dst_af)
+                        else:
+                            self.state._add_var_points_flow(
+                                arg_ctx,
+                                self.state.raw_field(scope, context, dst_obj, key(kw_name)),
+                            )
+                            self.state._add_var_points_flow(
+                                arg_ctx, self.state.raw_field(scope, context, dst_obj, elem())
+                            )
+                            key_obj = ConstantObject(
+                                context, AllocSite(call.stmt, AllocKind.CONSTANT), kw_name
+                            )
+                            dst_keys = self.state.raw_field(scope, context, dst_obj, dict_keys())
+                            self.state._worklist.add(
+                                (
+                                    scope,
+                                    self.state.normal_node(dst_keys),
+                                    PointsToSet.singleton(key_obj, arena=self.state.arena),
                                 )
-                                self.state._add_var_points_flow(arg_ctx, dst_af)
-                                if not is_dunder_name(kw_name):
-                                    self.state.register_named_attr_writer(dst_obj.instance, dst_af)
-                            else:
-                                wired_kwargs.add(kw_edge)
-                                self.state._add_var_points_flow(
-                                    arg_ctx,
-                                    self.state.raw_field(scope, context, dst_obj, key(kw_name)),
-                                )
-                                self.state._add_var_points_flow(
-                                    arg_ctx, self.state.raw_field(scope, context, dst_obj, elem())
-                                )
-                                key_obj = ConstantObject(
-                                    context, AllocSite(call.stmt, AllocKind.CONSTANT), kw_name
-                                )
-                                dst_keys = self.state.raw_field(
-                                    scope, context, dst_obj, dict_keys()
-                                )
-                                self.state._worklist.add(
-                                    (
-                                        scope,
-                                        self.state.normal_node(dst_keys),
-                                        PointsToSet.singleton(key_obj, arena=self.state.arena),
-                                    )
-                                )
+                            )
 
-                self.state.dependencies.subscribe(
+                self.state.on_each_object(
                     ("dict-update-named-kwargs", scope, context, call, recv_var),
-                    (recv_ctx,),
-                    sync_named_kwargs,
-                    run_initial=True,
+                    recv_ctx,
+                    on_named_kw_dst,
+                    immediate=True,
                 )
 
-        for index, source in enumerate(sources):
-            if solver is None:
-                value_var = self._make_temp_var(f"dict_update_value_{index}", call)
-                constraints.append(LoadConstraint(base=source, field=elem(), target=value_var))
-                constraints.append(StoreConstraint(base=recv_var, field=elem(), source=value_var))
-                constraints.append(
-                    StoreConstraint(base=recv_var, field=elem_only(), source=value_var)
-                )
-                continue
+        def _watch_update_source(src_idx: int, src_var: "Variable") -> None:
+            src_ctx = self.state.get_variable(scope, context, src_var)
+            last_pts: Optional[PointsToSet] = None
+            pending_instances: List[InstanceObject] = []
+            dict_sync_installed = False
+            custom_map_installed = False
+            pair_unpack_installed = False
 
-            def emit(src_var: "Variable" = source, src_idx: int = index) -> None:
-                src_ctx = self.state.get_variable(scope, context, src_var)
-                points = self.state.get_points_to(src_ctx)
-                if not points:
-                    return
-                if any(isinstance(obj, (DictObject, DictViewObject)) for obj in points):
-                    src_var_ctx = self.state.get_variable(scope, context, src_var)
-                    recv_ctx = self.state.get_variable(scope, context, recv_var)
-                    seen_src_objs: Set[DictObject] = set()
-                    seen_src_views: Dict[DictViewObject, "Ctx[Any]"] = {}
-                    wired_keys: Set[Tuple[DictObject, object, object]] = set()
-                    wired_unknown: Set[Tuple[DictObject, object]] = set()
-                    wired_views: Set[Tuple[DictViewObject, object]] = set()
-                    subscribed_view_unknown: Set[Tuple[DictObject, object]] = set()
-
-                    def sync_known_keys(
-                        src_c: "Ctx[Any]" = src_var_ctx, dst_ctx: "Ctx[Any]" = recv_ctx
-                    ) -> None:
-                        for src_obj in self.state.get_points_to(src_c):
-                            if isinstance(src_obj, DictViewObject):
-                                val_ctx = seen_src_views.get(src_obj)
-                                if val_ctx is None:
-                                    val_var = self._make_temp_var(
-                                        f"dict_update_view_val_{src_idx}_{stable_token(src_obj)}",
-                                        call,
-                                    )
-                                    val_ctx = self.state.get_variable(scope, context, val_var)
-                                    seen_src_views[src_obj] = val_ctx
-                                    inst = src_obj.instance
-                                    self.state._add_var_points_flow(
-                                        self.state.raw_field(scope, context, inst, elem()),
-                                        val_ctx,
-                                    )
-                                    self.state._add_var_points_flow(
-                                        self.state.raw_field(scope, context, inst, dynamic_attr()),
-                                        val_ctx,
-                                    )
-                                    self.state.register_dynamic_attr_wildcard_reader(inst, val_ctx)
-                                src_keys_ctx = self.state.raw_field(
-                                    scope, context, src_obj.instance, dict_keys()
-                                )
-                                for dst_obj in self.state.get_points_to(dst_ctx):
-                                    view_pair = (src_obj, dst_obj)
-                                    if view_pair in wired_views:
-                                        continue
-                                    wired_views.add(view_pair)
-                                    if isinstance(dst_obj, DictViewObject):
-                                        dyn_field = self.state.activate_dynamic_attr_writer(
-                                            scope, context, dst_obj.instance
-                                        )
-                                        self.state._add_var_points_flow(val_ctx, dyn_field)
-                                        self.state._add_var_points_flow(
-                                            src_keys_ctx,
-                                            self.state.raw_field(
-                                                scope, context, dst_obj.instance, dict_keys()
-                                            ),
-                                        )
-                                    else:
-                                        self.state._add_var_points_flow(
-                                            src_keys_ctx,
-                                            self.state.raw_field(
-                                                scope, context, dst_obj, dict_keys()
-                                            ),
-                                        )
-                                        self.state._add_var_points_flow(
-                                            val_ctx,
-                                            self.state.raw_field(scope, context, dst_obj, elem()),
-                                        )
-                                        self.state._add_var_points_flow(
-                                            val_ctx,
-                                            self.state.raw_field(
-                                                scope, context, dst_obj, elem_only()
-                                            ),
-                                        )
-                                continue
-                            if not isinstance(src_obj, DictObject):
-                                continue
-                            if src_obj not in seen_src_objs:
-                                seen_src_objs.add(src_obj)
-                                keys_field = self.state.raw_field(
-                                    scope, context, src_obj, dict_keys()
-                                )
-
-                                def copy_keys(
-                                    s_obj: DictObject = src_obj,
-                                    k_ctx: "Ctx[Any]" = keys_field,
-                                ) -> None:
-                                    dst_objs = list(self.state.get_points_to(dst_ctx))
-                                    if not dst_objs:
-                                        return
-                                    for k_obj in self.state.get_points_to(k_ctx):
-                                        if not isinstance(k_obj, ConstantObject) or not isinstance(
-                                            k_obj.value, (str, int, float, bool)
-                                        ):
-                                            continue
-                                        src_kf = self.state.raw_field(
-                                            scope, context, s_obj, key(k_obj.value)
-                                        )
-                                        for dst_obj in dst_objs:
-                                            edge_id = (s_obj, dst_obj, k_obj.value)
-                                            if edge_id in wired_keys:
-                                                continue
-                                            if isinstance(dst_obj, DictViewObject):
-                                                wired_keys.add(edge_id)
-                                                if isinstance(k_obj.value, str):
-                                                    dst_af = self.state.raw_field(
-                                                        scope,
-                                                        context,
-                                                        dst_obj.instance,
-                                                        attr(k_obj.value),
-                                                    )
-                                                    self.state._add_var_points_flow(src_kf, dst_af)
-                                                    if not is_dunder_name(k_obj.value):
-                                                        self.state.register_named_attr_writer(
-                                                            dst_obj.instance, dst_af
-                                                        )
-                                            else:
-                                                wired_keys.add(edge_id)
-                                                dst_kf = self.state.raw_field(
-                                                    scope, context, dst_obj, key(k_obj.value)
-                                                )
-                                                self.state._add_var_points_flow(src_kf, dst_kf)
-                                                self.state._add_var_points_flow(
-                                                    src_kf,
-                                                    self.state.raw_field(
-                                                        scope, context, dst_obj, elem()
-                                                    ),
-                                                )
-
-                                self.state.dependencies.subscribe(
-                                    (
-                                        "dict-update-known-keys",
-                                        scope,
-                                        context,
-                                        call,
-                                        recv_var,
-                                        src_idx,
-                                        src_obj,
-                                    ),
-                                    (keys_field, dst_ctx),
-                                    copy_keys,
-                                    run_initial=True,
-                                )
-
-                            is_precise_src = src_obj in self.state._precise_container_objects
-                            src_unk_field = elem_only() if is_precise_src else elem()
-                            src_unk_ctx = self.state.raw_field(
-                                scope, context, src_obj, src_unk_field
-                            )
-                            src_keys_ctx = self.state.raw_field(
-                                scope, context, src_obj, dict_keys()
-                            )
-                            for dst_obj in self.state.get_points_to(dst_ctx):
-                                pair = (src_obj, dst_obj)
-                                if isinstance(dst_obj, DictViewObject):
-                                    if pair in subscribed_view_unknown:
-                                        continue
-                                    subscribed_view_unknown.add(pair)
-
-                                    def sync_view_dynamic(
-                                        s_unk: "Ctx[Any]" = src_unk_ctx,
-                                        inst: "AbstractObject" = dst_obj.instance,
-                                    ) -> None:
-                                        if not self.state.get_points_to(s_unk):
-                                            return
-                                        dyn_field = self.state.activate_dynamic_attr_writer(
-                                            scope, context, inst
-                                        )
-                                        self.state._add_var_points_flow(s_unk, dyn_field)
-
-                                    self.state.dependencies.subscribe(
-                                        (
-                                            "dict-update-view-dyn",
-                                            scope,
-                                            context,
-                                            call,
-                                            recv_var,
-                                            src_idx,
-                                            src_obj,
-                                            dst_obj,
-                                        ),
-                                        (src_unk_ctx,),
-                                        sync_view_dynamic,
-                                        run_initial=True,
-                                    )
-                                else:
-                                    if pair in wired_unknown:
-                                        continue
-                                    wired_unknown.add(pair)
-                                    self.state._add_var_points_flow(
-                                        src_keys_ctx,
-                                        self.state.raw_field(scope, context, dst_obj, dict_keys()),
-                                    )
-                                    self.state._add_var_points_flow(
-                                        src_unk_ctx,
-                                        self.state.raw_field(scope, context, dst_obj, elem()),
-                                    )
-                                    self.state._add_var_points_flow(
-                                        src_unk_ctx,
-                                        self.state.raw_field(scope, context, dst_obj, elem_only()),
-                                    )
-
-                    self.state.dependencies.subscribe(
-                        ("dict-update-known-key-sources", scope, context, call, recv_var, src_idx),
-                        (src_var_ctx, recv_ctx),
-                        sync_known_keys,
-                        run_initial=True,
+            def _check_update_instance(obj: InstanceObject) -> None:
+                nonlocal custom_map_installed, pair_unpack_installed
+                if self._instance_has_mapping_keys(obj):
+                    if not custom_map_installed:
+                        custom_map_installed = True
+                        self._install_custom_mapping_into_dict(
+                            scope,
+                            context,
+                            call,
+                            src_var,
+                            target_var=recv_var,
+                            tag=f"dict-update-cmap-{src_idx}",
+                        )
+                elif not pair_unpack_installed:
+                    pair_unpack_installed = True
+                    self._install_pair_unpacking(
+                        scope,
+                        context,
+                        call,
+                        src_var,
+                        target_var=recv_var,
+                        tag=f"dict-update-pair-{src_idx}",
                     )
-                has_custom_map = False
-                has_pair_source = False
-                for obj in points:
+
+            def _recheck_update_instances() -> None:
+                for inst in list(pending_instances):
+                    _check_update_instance(inst)
+
+            def emit() -> None:
+                nonlocal last_pts, dict_sync_installed, pair_unpack_installed
+                points = self.state.get_points_to(src_ctx)
+                if not points or points == last_pts:
+                    return
+                delta = (
+                    points - last_pts
+                    if last_pts is not None and points.arena is last_pts.arena
+                    else points
+                )
+                last_pts = points
+                for obj in delta:
                     if isinstance(obj, (DictObject, DictViewObject)):
+                        if not dict_sync_installed:
+                            dict_sync_installed = True
+                            self._sync_dict_source_into_target(
+                                scope,
+                                context,
+                                call,
+                                src_var,
+                                recv_var,
+                                tag=f"dict-update-{src_idx}",
+                            )
                         continue
                     if isinstance(obj, InstanceObject):
+                        pending_instances.append(obj)
                         if isinstance(getattr(obj, "class_obj", None), ClassObject):
                             self.state.dependencies.subscribe(
                                 (
@@ -873,39 +1137,40 @@ class _MappingBuiltinsMixin:
                                     obj.class_obj,
                                 ),
                                 (("class-variants", obj.class_obj),),
-                                emit,
+                                _recheck_update_instances,
                                 run_initial=False,
                             )
-                        if self._instance_has_mapping_keys(obj):
-                            has_custom_map = True
-                            continue
-                    has_pair_source = True
-                if has_custom_map:
-                    self._install_custom_mapping_into_dict(
-                        scope,
-                        context,
-                        call,
-                        src_var,
-                        target_var=recv_var,
-                        tag=f"dict-update-cmap-{src_idx}",
-                    )
-                if has_pair_source:
-                    self._install_pair_unpacking(
-                        scope,
-                        context,
-                        call,
-                        src_var,
-                        target_var=recv_var,
-                        tag=f"dict-update-pair-{src_idx}",
-                    )
+                        _check_update_instance(obj)
+                        continue
+                    if not pair_unpack_installed:
+                        pair_unpack_installed = True
+                        self._install_pair_unpacking(
+                            scope,
+                            context,
+                            call,
+                            src_var,
+                            target_var=recv_var,
+                            tag=f"dict-update-pair-{src_idx}",
+                        )
 
             self._defer_on_source(
-                ("dict-update-source", scope, context, call, recv_var, index),
+                ("dict-update-source", scope, context, call, recv_var, src_idx),
                 scope,
                 context,
-                source,
+                src_var,
                 emit,
             )
+
+        for index, source in enumerate(sources):
+            if solver is None:
+                value_var = self._make_temp_var(f"dict_update_value_{index}", call)
+                constraints.append(LoadConstraint(base=source, field=elem(), target=value_var))
+                constraints.append(StoreConstraint(base=recv_var, field=elem(), source=value_var))
+                constraints.append(
+                    StoreConstraint(base=recv_var, field=elem_only(), source=value_var)
+                )
+                continue
+            _watch_update_source(index, source)
 
         return constraints
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, List, Optional, Set
 
+from pyflow.ir.canonical import AllocSequence, ContainerKind
+
 from ..builtin_types import BUILTIN_EXCEPTION_NAMES
 from ..constraints import (
     AllocConstraint,
@@ -16,7 +18,7 @@ from ..constraints import (
     StoreConstraint,
     StoreSubscrConstraint,
 )
-from ..heap_model import attr, dict_keys, elem, elem_only, key
+from ..heap_model import SEQUENCE_POSITION_LIMIT, attr, dict_keys, elem, elem_only, key
 from ..object import (
     AllocKind,
     AllocSite,
@@ -26,6 +28,7 @@ from ..object import (
     BuiltinMethodObject,
     ClassObject,
     ConstantObject,
+    DictObject,
     FrozenSetObject,
     GeneratorObject,
     InstanceObject,
@@ -35,7 +38,8 @@ from ..object import (
 )
 from ..pointer_flow_graph import NormalNode
 from ..points_to_set import PointsToSet
-from ..variable import Variable
+from ..stable_key import stable_token
+from ..variable import Variable, VariableKind
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -247,73 +251,6 @@ class _SequenceBuiltinsMixin:
                         emit_iter_result,
                     )
 
-            needs_getitem_iter = False
-            for obj in points:
-                if isinstance(obj, ClassObject):
-                    if not self._class_has_metaclass_dunder(
-                        obj, "__iter__"
-                    ) and self._class_has_metaclass_dunder(obj, "__getitem__"):
-                        needs_getitem_iter = True
-                        break
-                    continue
-                if not isinstance(obj, InstanceObject):
-                    continue
-                if isinstance(getattr(obj, "class_obj", None), ClassObject):
-                    self.state.dependencies.subscribe(
-                        (
-                            f"{prefix}-iter-elem-cls",
-                            scope,
-                            context,
-                            call,
-                            source_var,
-                            elem_var,
-                            obj.class_obj,
-                        ),
-                        (("class-variants", obj.class_obj),),
-                        emit,
-                        run_initial=False,
-                    )
-                has_iter, has_getitem, is_container = self._instance_iter_capabilities(obj)
-                if has_getitem and not has_iter and not is_container:
-                    needs_getitem_iter = True
-                    break
-            if needs_getitem_iter:
-                gi_key = ("iter-elem-getitem", scope, context, call, source_var, elem_var)
-                if gi_key not in self._installed_iteration_helpers:
-                    self._installed_iteration_helpers.add(gi_key)
-                    idx_var = self._make_temp_var(f"{prefix}_gi_idx", call)
-                    idx_ctx = self.state.get_variable(scope, context, idx_var)
-                    idx_const = ConstantObject(
-                        context,
-                        AllocSite.constant(0, token=("iter_elem_gi_idx", id(call)), site=call.stmt),
-                        0,
-                    )
-                    solver.handle_new_points_to(
-                        idx_ctx, scope, PointsToSet.singleton(idx_const, arena=self.state.arena)
-                    )
-                    gi_var = self._make_temp_var(f"optional_callee@{prefix}_gi", call)
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        AttrReadConstraint(
-                            base=source_var,
-                            attr="__getitem__",
-                            target=gi_var,
-                            call_site=call.call_site,
-                        ),
-                    )
-                    solver.add_constraint(
-                        scope,
-                        context,
-                        CallConstraint(
-                            callee=gi_var,
-                            args=(idx_var,),
-                            kwargs=(),
-                            target=elem_var,
-                            call_site=call.call_site,
-                        ),
-                    )
-
         self._defer_on_source(
             (f"{prefix}-iter-elem", scope, context, call, source_var, elem_var),
             scope,
@@ -426,6 +363,83 @@ class _SequenceBuiltinsMixin:
             run_initial=True,
         )
 
+    @staticmethod
+    def _literal_seq_length(obj: "AbstractObject") -> Optional[int]:
+        """Return statically known literal sequence length, or ``None``."""
+        alloc_site = getattr(obj, "alloc_site", None)
+        explicit_len = getattr(alloc_site, "literal_length", None)
+        if explicit_len is not None:
+            return explicit_len
+        if getattr(alloc_site, "positions_complete", None) is False:
+            return None
+        stmt = getattr(alloc_site, "stmt", None)
+        if (
+            isinstance(stmt, AllocSequence)
+            and stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+            and not any(starred for _, starred in stmt.elements)
+        ):
+            return len(stmt.elements)
+        return None
+
+    def _store_list_tail_elem(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        base_var: "Variable",
+        elem_var: "Variable",
+        tag: str,
+    ) -> None:
+        """Route ``list.append``/``extend`` items without poisoning literal prefix keys.
+
+        For a precise literal ``ListObject`` with ``0 < lit_len < SEQUENCE_POSITION_LIMIT``,
+        appended items flow to ``elem()`` and to a shared per-list tail node wired to
+        ``key(lit_len .. SEQUENCE_POSITION_LIMIT - 1)``.  Any shrinking/shifting mutation
+        (``pop``, ``insert``, ``remove``, ``clear``, ``sort``, ``reverse``, ``__delitem__``,
+        ``__imul__``) calls ``_demote_positional_list`` which wires ``elem() -> elem_only()``,
+        preserving soundness and FIFO/LIFO order-invariance.
+        """
+        base_ctx = self.state.get_variable(scope, context, base_var)
+        elem_ctx = self.state.get_variable(scope, context, elem_var)
+
+        def on_list_obj(base_obj: "AbstractObject") -> None:
+            self.state._add_var_points_flow(
+                elem_ctx, self.state.get_field(scope, context, base_obj, elem())
+            )
+            if (
+                isinstance(base_obj, ListObject)
+                and base_obj in self.state._precise_container_objects
+            ):
+                lit_len = self._literal_seq_length(base_obj)
+                if lit_len is not None and 0 < lit_len < SEQUENCE_POSITION_LIMIT:
+                    owner_scope = self.state.obj_scope.get(base_obj, scope)
+                    tail_var = Variable(
+                        f"$list_append_tail@{stable_token(base_obj)}",
+                        VariableKind.TEMPORARY,
+                    )
+                    tail_ctx = self.state.get_variable(owner_scope, owner_scope.context, tail_var)
+                    if base_obj not in self._list_append_tail_wired:
+                        self._list_append_tail_wired.add(base_obj)
+                        for idx in range(lit_len, SEQUENCE_POSITION_LIMIT):
+                            self.state._add_var_points_flow(
+                                tail_ctx,
+                                self.state.raw_field(
+                                    owner_scope, owner_scope.context, base_obj, key(idx)
+                                ),
+                            )
+                    self.state._add_var_points_flow(elem_ctx, tail_ctx)
+                    return
+            self.state._add_var_points_flow(
+                elem_ctx, self.state.get_field(scope, context, base_obj, elem_only())
+            )
+
+        self.state.on_each_object(
+            (tag, scope, context, call, base_var, elem_var),
+            base_ctx,
+            on_list_obj,
+            immediate=True,
+        )
+
     def _handle_list_append(
         self,
         scope: "Scope",
@@ -435,40 +449,30 @@ class _SequenceBuiltinsMixin:
     ) -> List["Constraint"]:
         """Handle list.append(x).
 
-        Stores x to list.elem() by directly setting up PFG edge and also adding
-        a StoreConstraint as a fallback for cases where the receiver's points-to
-        set is populated after this call.
+        Stores x to list.elem() and either the unshifted literal tail cells or
+        elem_only(), preserving prefix precision across non-shrinking appends.
         """
         constraints = []
 
         if len(call.args) > 0 and method_obj.receiver_var:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
-            # Get the first argument (the item to append)
             item_var = call.args[0]
             if isinstance(method_obj.receiver, ByteArrayObject):
                 self._install_user_special_method_call(scope, context, call, item_var, "__index__")
 
-            # Get contextualized variables
-            base_ctx_var = self.state.get_variable(scope, context, method_obj.receiver_var)
-            item_ctx_var = self.state.get_variable(scope, context, item_var)
-
-            # Directly set up the PFG edge from item to receiver.elem()
-            # This handles cases where the receiver already has objects
-            base_pts = self.state.get_points_to(base_ctx_var)
-            for base_obj in base_pts:
-                field_access = self.state.get_field(scope, context, base_obj, elem())
-                self.state._add_var_points_flow(item_ctx_var, field_access)
-                positional_only = self.state.get_field(scope, context, base_obj, elem_only())
-                self.state._add_var_points_flow(item_ctx_var, positional_only)
-
-            # ALSO add a StoreConstraint as fallback for lazy resolution
-            # This ensures the store is captured even if the list object is created later
-            constraints.append(
-                StoreConstraint(base=method_obj.receiver_var, field=elem(), source=item_var)
-            )
-            constraints.append(
-                StoreConstraint(base=method_obj.receiver_var, field=elem_only(), source=item_var)
-            )
+            if self._solver is None:
+                constraints.append(
+                    StoreConstraint(base=method_obj.receiver_var, field=elem(), source=item_var)
+                )
+                constraints.append(
+                    StoreConstraint(
+                        base=method_obj.receiver_var, field=elem_only(), source=item_var
+                    )
+                )
+            else:
+                self._store_list_tail_elem(
+                    scope, context, call, method_obj.receiver_var, item_var, "list-append-target"
+                )
 
         return constraints
 
@@ -481,11 +485,11 @@ class _SequenceBuiltinsMixin:
     ) -> List["Constraint"]:
         """Handle list.extend(iterable).
 
-        Loads from iterable.elem() and stores to list.elem().
+        Loads from iterable.elem() and stores to list.elem() and tail cells or
+        elem_only().
         """
         constraints = []
 
-        # Similar to append, but loads from iterable
         if len(call.args) > 0 and method_obj.receiver_var:
             self._mark_receiver_list_length_mutated(scope, context, method_obj.receiver_var, call)
             iterable_var = call.args[0]
@@ -497,20 +501,25 @@ class _SequenceBuiltinsMixin:
             )
             if isinstance(method_obj.receiver, ByteArrayObject):
                 self._install_user_special_method_call(scope, context, call, elem_var, "__index__")
-            constraints.append(
-                StoreConstraint(
-                    base=method_obj.receiver_var,
-                    field=elem(),
-                    source=elem_var,
+            if self._solver is None:
+                constraints.append(
+                    StoreConstraint(
+                        base=method_obj.receiver_var,
+                        field=elem(),
+                        source=elem_var,
+                    )
                 )
-            )
-            constraints.append(
-                StoreConstraint(
-                    base=method_obj.receiver_var,
-                    field=elem_only(),
-                    source=elem_var,
+                constraints.append(
+                    StoreConstraint(
+                        base=method_obj.receiver_var,
+                        field=elem_only(),
+                        source=elem_var,
+                    )
                 )
-            )
+            else:
+                self._store_list_tail_elem(
+                    scope, context, call, method_obj.receiver_var, elem_var, "list-extend-target"
+                )
 
         return constraints
 
@@ -812,6 +821,9 @@ class _SequenceBuiltinsMixin:
                 self._install_user_special_method_call(
                     scope, context, call, call.args[0], "__index__"
                 )
+                constraints.extend(
+                    self._demote_positional_list(scope, context, call, method_obj.receiver_var)
+                )
             else:
                 for idx, argument in enumerate(call.args):
                     elem_var = self._make_temp_var(f"inplace_list_elem_{idx}", call)
@@ -1009,6 +1021,72 @@ class _SequenceBuiltinsMixin:
 
         if isinstance(method_obj.receiver, ByteArrayObject):
             constraints = self._handle_binary_result(scope, context, call, method_obj)
+        elif (
+            container_type == "dict"
+            and method_obj.method_name in {"copy", "__or__", "__ror__"}
+            and self._solver is not None
+        ):
+            dict_obj = DictObject(
+                context,
+                AllocSite(stmt=call.stmt, kind=AllocKind.DICT, positions_complete=True),
+            )
+            self.state._precise_container_objects.add(dict_obj)
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(dict_obj, arena=self.state.arena)
+            )
+            dict_sources = [(method_obj.receiver_var, "recv")]
+            dict_sources.extend(
+                (argument, f"arg{index}") for index, argument in enumerate(call.args)
+            )
+            for source, label in dict_sources:
+                self._sync_dict_source_into_target(
+                    scope,
+                    context,
+                    call,
+                    source,
+                    call.target,
+                    tag=f"dict-binop-{method_obj.method_name}-{label}",
+                    copy_dict_subclass=True,
+                )
+            return []
+        elif (
+            container_type in {"list", "tuple"}
+            and method_obj.method_name == "copy"
+            and self._solver is not None
+        ):
+            seq_cls = ListObject if container_type == "list" else TupleObject
+            seq_obj = seq_cls(context, AllocSite(stmt=call.stmt, kind=kind))
+            target_ctx = self.state.get_variable(scope, context, call.target)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(seq_obj, arena=self.state.arena)
+            )
+            self.state._precise_container_objects.add(seq_obj)
+            elem_var = self._make_temp_var(f"seq_copy_{method_obj.method_name}_elem", call)
+            entry = (scope, context, method_obj.receiver_var, elem_var)
+            entries = self.state._sequence_copy_sources[seq_obj]
+            if entry not in entries:
+                entries.append(entry)
+            self._defer_on_source(
+                ("seq-copy-binop", scope, context, call, seq_obj),
+                scope,
+                context,
+                method_obj.receiver_var,
+                lambda: self.state.sync_sequence_copy_sources(seq_obj),
+            )
+            return [
+                LoadConstraint(base=method_obj.receiver_var, field=elem(), target=elem_var),
+                StoreConstraint(base=call.target, field=elem(), source=elem_var),
+            ]
+        elif (
+            container_type in {"list", "tuple"}
+            and method_obj.method_name == "__add__"
+            and len(call.args) == 1
+            and self._solver is not None
+        ):
+            return self._handle_precise_sequence_add(
+                scope, context, call, method_obj.receiver_var, call.args[0], kind
+            )
         elif isinstance(method_obj.receiver, FrozenSetObject) and self._solver is not None:
             result = (
                 method_obj.receiver
@@ -1063,6 +1141,144 @@ class _SequenceBuiltinsMixin:
                     StoreConstraint(base=call.target, field=dict_keys(), source=keys_var)
                 )
         return constraints
+
+    def _handle_precise_sequence_add(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        left_var: "Variable",
+        right_var: "Variable",
+        kind: AllocKind,
+    ) -> List["Constraint"]:
+        """Concatenate two lists or tuples while preserving positional keys when sound."""
+        seq_cls = ListObject if kind is AllocKind.LIST else TupleObject
+        res_obj = seq_cls(context, AllocSite(stmt=call.stmt, kind=kind))
+        self.state._precise_container_objects.add(res_obj)
+        target_ctx = self.state.get_variable(scope, context, call.target)
+        self._solver.handle_new_points_to(
+            target_ctx, scope, PointsToSet.singleton(res_obj, arena=self.state.arena)
+        )
+        left_elem = self._make_temp_var("seq_add_left_elem", call)
+        right_elem = self._make_temp_var("seq_add_right_elem", call)
+        left_ctx = self.state.get_variable(scope, context, left_var)
+        right_ctx = self.state.get_variable(scope, context, right_var)
+        right_elem_ctx = self.state.get_variable(scope, context, right_elem)
+        res_elem_only = self.state.raw_field(scope, context, res_obj, elem_only())
+        demoted = False
+
+        def demote_res(src_obj: Optional["AbstractObject"] = None) -> None:
+            nonlocal demoted
+            if src_obj is not None:
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, src_obj, elem()),
+                    res_elem_only,
+                )
+            if not demoted:
+                demoted = True
+                self.state._add_var_points_flow(
+                    self.state.get_variable(scope, context, left_elem), res_elem_only
+                )
+                self.state._add_var_points_flow(right_elem_ctx, res_elem_only)
+
+        def on_left_obj(left_obj: "AbstractObject") -> None:
+            if (
+                not isinstance(left_obj, (ListObject, TupleObject))
+                or left_obj not in self.state._precise_container_objects
+            ):
+                demote_res(left_obj)
+                return
+            left_len = self._literal_seq_length(left_obj)
+            if left_len is None:
+                demote_res(left_obj)
+                return
+            if isinstance(left_obj, ListObject):
+                if self.state.is_list_length_mutated(left_obj):
+                    demote_res(left_obj)
+                    return
+                self.state.dependencies.subscribe_once_nonempty(
+                    ("seq-add-left-len", scope, context, call, res_obj, left_obj),
+                    (("list-length-mutated", left_obj),),
+                    lambda lo=left_obj: demote_res(lo),
+                )
+            self.state._add_var_points_flow(
+                self.state.raw_field(scope, context, left_obj, elem_only()),
+                res_elem_only,
+            )
+            for idx in range(min(left_len, SEQUENCE_POSITION_LIMIT)):
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, left_obj, key(idx)),
+                    self.state.raw_field(scope, context, res_obj, key(idx)),
+                )
+
+        def on_pair(left_obj: "AbstractObject", right_obj: "AbstractObject") -> None:
+            if (
+                not isinstance(left_obj, (ListObject, TupleObject))
+                or left_obj not in self.state._precise_container_objects
+            ):
+                demote_res(left_obj)
+                return
+            left_len = self._literal_seq_length(left_obj)
+            if left_len is None or (
+                isinstance(left_obj, ListObject) and self.state.is_list_length_mutated(left_obj)
+            ):
+                demote_res(left_obj)
+                return
+            if (
+                not isinstance(right_obj, (ListObject, TupleObject))
+                or right_obj not in self.state._precise_container_objects
+            ):
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, right_obj, elem()),
+                    res_elem_only,
+                )
+                return
+            self.state._add_var_points_flow(
+                self.state.raw_field(scope, context, right_obj, elem_only()),
+                res_elem_only,
+            )
+            max_rhs = max(0, SEQUENCE_POSITION_LIMIT - left_len)
+            right_len = self._literal_seq_length(right_obj)
+            if right_len is not None and not (
+                isinstance(right_obj, ListObject) and self.state.is_list_length_mutated(right_obj)
+            ):
+                if isinstance(right_obj, ListObject):
+                    self.state.dependencies.subscribe_once_nonempty(
+                        ("seq-add-right-len", scope, context, call, res_obj, right_obj),
+                        (("list-length-mutated", right_obj),),
+                        lambda ro=right_obj: self.state._add_var_points_flow(
+                            self.state.raw_field(scope, context, ro, elem()),
+                            res_elem_only,
+                        ),
+                    )
+                rhs_count = min(right_len, max_rhs)
+            else:
+                rhs_count = max_rhs
+            for j in range(rhs_count):
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, right_obj, key(j)),
+                    self.state.raw_field(scope, context, res_obj, key(left_len + j)),
+                )
+
+        self.state.on_each_object(
+            ("seq-add-left", scope, context, call, res_obj),
+            left_ctx,
+            on_left_obj,
+            immediate=True,
+        )
+        self.state.on_each_pair(
+            ("seq-add-pair", scope, context, call, res_obj),
+            left_ctx,
+            right_ctx,
+            on_pair,
+            immediate=True,
+        )
+        return [
+            LoadConstraint(base=left_var, field=elem(), target=left_elem),
+            StoreConstraint(base=call.target, field=elem(), source=left_elem),
+            LoadConstraint(base=right_var, field=elem(), target=right_elem),
+            StoreConstraint(base=call.target, field=elem(), source=right_elem),
+        ]
 
     def _handle_type_union_binop(
         self,
@@ -1152,9 +1368,9 @@ class _SequenceBuiltinsMixin:
                 self._install_user_special_method_call(
                     scope, context, call, call.args[0], "__index__"
                 )
-                constraints.extend(
-                    self._demote_positional_list(scope, context, call, method_obj.receiver_var)
-                )
+            constraints.extend(
+                self._demote_positional_list(scope, context, call, method_obj.receiver_var)
+            )
         if not call.target:
             return constraints
         if container_type == "dict":

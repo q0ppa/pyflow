@@ -18,6 +18,7 @@ class DunderHookSpec:
     kw_name: Optional[str] = None
     min_args: int = 1
     extra_args_from: Optional[str] = None  # None | "rest" | "arg0"
+    extra_kw_names: Tuple[str, ...] = ()
     forward_result: bool = False
     truth_protocol: bool = False
 
@@ -93,7 +94,7 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
     "int": BuiltinFlowSpec(
         alloc_kind=AllocKind.INTEGER,
         hooks=(
-            DunderHookSpec(arg_index=0, methods=("__int__", "__index__")),
+            DunderHookSpec(arg_index=0, methods=("__int__", "__index__", "__trunc__")),
             DunderHookSpec(arg_index=1, methods=("__index__",)),
             DunderHookSpec(kw_name="base", methods=("__index__",)),
         ),
@@ -106,7 +107,7 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
     "repr": _REPR_SPEC,
     "ascii": _REPR_SPEC,
     "hash": BuiltinFlowSpec(
-        generic_name="scalar",
+        alloc_kind=AllocKind.INTEGER,
         hooks=(DunderHookSpec(arg_index=0, methods=("__hash__",)),),
     ),
     "chr": _INDEX_TO_STR_SPEC,
@@ -120,6 +121,14 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
                 arg_index=0,
                 methods=("__round__",),
                 extra_args_from="rest",
+                extra_kw_names=("ndigits",),
+                forward_result=True,
+            ),
+            DunderHookSpec(
+                kw_name="number",
+                methods=("__round__",),
+                extra_args_from="rest",
+                extra_kw_names=("ndigits",),
                 forward_result=True,
             ),
             DunderHookSpec(arg_index=1, methods=("__index__",)),
@@ -137,6 +146,14 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
                 arg_index=0,
                 methods=("__pow__",),
                 extra_args_from="rest",
+                extra_kw_names=("exp", "mod"),
+                forward_result=True,
+            ),
+            DunderHookSpec(
+                kw_name="base",
+                methods=("__pow__",),
+                extra_args_from="rest",
+                extra_kw_names=("exp", "mod"),
                 forward_result=True,
             ),
             DunderHookSpec(
@@ -144,6 +161,13 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
                 min_args=2,
                 methods=("__rpow__",),
                 extra_args_from="arg0",
+                forward_result=True,
+            ),
+            DunderHookSpec(
+                kw_name="exp",
+                methods=("__rpow__",),
+                extra_args_from="arg0",
+                extra_kw_names=("base",),
                 forward_result=True,
             ),
         ),
@@ -156,8 +180,8 @@ FUNCTION_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
     ),
     "exit": _GENERIC_SCALAR_SPEC,
     "quit": _GENERIC_SCALAR_SPEC,
-    "id": _GENERIC_SCALAR_SPEC,
-    "ord": _GENERIC_SCALAR_SPEC,
+    "id": BuiltinFlowSpec(alloc_kind=AllocKind.INTEGER),
+    "ord": BuiltinFlowSpec(alloc_kind=AllocKind.INTEGER),
 }
 
 
@@ -206,7 +230,7 @@ METHOD_FLOW_SPECS: Dict[str, BuiltinFlowSpec] = {
     "__float__": _DELEGATE_FLOAT_METHOD_SPEC,
     # None-returning in-place methods
     "reverse": BuiltinFlowSpec(return_const_none=True, demote_list_receiver=True),
-    "clear": _NONE_METHOD_SPEC,
+    "clear": BuiltinFlowSpec(return_const_none=True, demote_list_receiver=True),
     "reconfigure": _NONE_METHOD_SPEC,
     "release": _NONE_METHOD_SPEC,
 }

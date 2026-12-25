@@ -1391,63 +1391,34 @@ class _IterationBuiltinsMixin:
             call_args=(target_var,),
             forward_result=True,
         )
-        last: set = set()
-
-        def emit() -> None:
-            target_ctx = self.state.get_variable(scope, context, target_var)
-            target_points = self.state.get_points_to(target_ctx)
-            if not any(
-                isinstance(obj, (ListObject, TupleObject, SetObject)) for obj in target_points
-            ):
-                return
-            source_ctx = self.state.get_variable(scope, context, source_var)
-            points = self.state.get_points_to(source_ctx)
-            fields = tuple(
-                (field, suffix)
-                for field, suffix in ((elem(), "elem"), (dict_keys(), "key"))
-                if field in self._iteration_fields(points)
-            )
-            signature = (frozenset(points), frozenset(field for field, _ in fields))
-            if signature in last:
-                return
-            last.add(signature)
-            for field, suffix in fields:
-                tmp_var = self._make_temp_var(f"sum_{suffix}", call)
-                flat_var = self._make_temp_var(f"sum_flat_{suffix}", call)
-                solver.add_constraint(
-                    scope,
-                    context,
-                    LoadConstraint(base=source_var, field=field, target=tmp_var),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    LoadConstraint(base=tmp_var, field=elem(), target=flat_var),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=target_var, field=elem(), source=tmp_var),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=target_var, field=elem_only(), source=tmp_var),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=target_var, field=elem(), source=flat_var),
-                )
-                solver.add_constraint(
-                    scope,
-                    context,
-                    StoreConstraint(base=target_var, field=elem_only(), source=flat_var),
-                )
-
-        source_ctx = self.state.get_variable(scope, context, source_var)
         target_ctx = self.state.get_variable(scope, context, target_var)
-        self.state.dependencies.subscribe(("sum-source", scope, context, call), (source_ctx,), emit)
-        self.state.dependencies.subscribe(("sum-target", scope, context, call), (target_ctx,), emit)
-        emit()
+        sum_item_ctx = self.state.get_variable(scope, context, sum_item_var)
+        flat_var = self._make_temp_var("sum_flat", call)
+        flat_ctx = self.state.get_variable(scope, context, flat_var)
+        flat_load_installed = False
+
+        def on_sum_target(obj: "AbstractObject") -> None:
+            nonlocal flat_load_installed
+            if not flat_load_installed:
+                flat_load_installed = True
+                solver.add_constraint(
+                    scope,
+                    context,
+                    LoadConstraint(base=sum_item_var, field=elem(), target=flat_var),
+                )
+            elem_field = self.state.raw_field(scope, context, obj, elem())
+            elem_only_field = self.state.raw_field(scope, context, obj, elem_only())
+            self.state._add_var_points_flow(flat_ctx, elem_field)
+            self.state._add_var_points_flow(flat_ctx, elem_only_field)
+            if isinstance(obj, SetObject):
+                self.state._add_var_points_flow(sum_item_ctx, elem_field)
+                self.state._add_var_points_flow(sum_item_ctx, elem_only_field)
+
+        self.state.on_each_object(
+            ("sum-target", scope, context, call),
+            target_ctx,
+            on_sum_target,
+            obj_types=(ListObject, TupleObject, SetObject),
+            immediate=True,
+        )
         return constraints

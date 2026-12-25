@@ -54,6 +54,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
+_PCT_MAPPING_KEY_RE_STR = re.compile(r"%\(([^)]+)\)")
+_PCT_MAPPING_KEY_RE_BYTES = re.compile(rb"%\(([^)]+)\)")
 
 
 class _PrimitiveBuiltinsMixin:
@@ -702,12 +704,16 @@ class _PrimitiveBuiltinsMixin:
             else None
         )
         emitted_keys: Set[Any] = set()
+        seen_templates: Set[Any] = set()
 
         def emit_for_template(template: Any) -> None:
+            if template in seen_templates:
+                return
+            seen_templates.add(template)
             matches = (
-                re.findall(rb"%\(([^)]+)\)", template)
+                _PCT_MAPPING_KEY_RE_BYTES.findall(template)
                 if isinstance(template, bytes)
-                else re.findall(r"%\(([^)]+)\)", template)
+                else _PCT_MAPPING_KEY_RE_STR.findall(template)
             )
             for match_key in matches:
                 if match_key in emitted_keys:
@@ -747,24 +753,22 @@ class _PrimitiveBuiltinsMixin:
                     ),
                 )
 
-        def sync_templates() -> None:
-            recv = getattr(method_obj, "receiver", None)
-            if isinstance(recv, ConstantObject) and isinstance(recv.value, (str, bytes)):
-                emit_for_template(recv.value)
-            if receiver_ctx is not None:
-                for obj in state.get_points_to(receiver_ctx):
-                    if isinstance(obj, ConstantObject) and isinstance(obj.value, (str, bytes)):
-                        emit_for_template(obj.value)
-
+        recv = getattr(method_obj, "receiver", None)
+        if isinstance(recv, ConstantObject) and isinstance(recv.value, (str, bytes)):
+            emit_for_template(recv.value)
         if receiver_ctx is not None:
-            state.dependencies.subscribe(
+
+            def on_receiver_obj(obj: "AbstractObject") -> None:
+                if isinstance(obj.value, (str, bytes)):
+                    emit_for_template(obj.value)
+
+            state.on_each_object(
                 ("str-pct-mapping", scope, context, call, method_obj),
-                (receiver_ctx,),
-                sync_templates,
-                run_initial=True,
+                receiver_ctx,
+                on_receiver_obj,
+                obj_types=ConstantObject,
+                immediate=True,
             )
-        else:
-            sync_templates()
 
     def _handle_generic_constructor(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint", builtin_name: str
@@ -870,7 +874,9 @@ class _PrimitiveBuiltinsMixin:
                         positions_complete=False,
                     ),
                 ),
-                LoadConstraint(base=call.args[1], field=elem(), target=members_var),
+                *self._emit_iterable_elem_reads(
+                    scope, context, call, call.args[1], members_var, "eg_members"
+                ),
                 StoreConstraint(
                     base=exceptions_var,
                     field=elem(),
@@ -1205,49 +1211,52 @@ class _PrimitiveBuiltinsMixin:
             if getattr(method_obj, "receiver_var", None) is not None
             else None
         )
+        from itertools import product
+
         dep_key = ("str-join", scope, context, call, method_obj)
         watched: Set[Any] = {items_ctx}
         if receiver_ctx is not None:
             watched.add(receiver_ctx)
         emitted_values: Set[str] = set()
+        seps: Set[str] = set()
+        recv = getattr(method_obj, "receiver", None)
+        if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+            seps.add(recv.value)
+        last_recv_pts: Optional[PointsToSet] = None
+        last_items_pts: Optional[PointsToSet] = None
+        seen_seqs: List["AbstractObject"] = []
+        seen_seqs_set: Set["AbstractObject"] = set()
+        seq_literal_len: dict = {}
+        seq_fields: dict = {}
+        seq_pos_choices: dict = {}
+        seq_valid: dict = {}
+        last_field_pts: dict = {}
 
-        def emit_joined() -> None:
-            seps: Set[str] = set()
-            recv = getattr(method_obj, "receiver", None)
-            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
-                seps.add(recv.value)
-            if receiver_ctx is not None:
-                for obj in state.get_points_to(receiver_ctx):
-                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
-                        seps.add(obj.value)
-            if not seps:
-                return
+        def _seq_literal_len(seq_obj: "AbstractObject") -> Optional[int]:
+            alloc_site = seq_obj.alloc_site
+            literal_len = getattr(alloc_site, "literal_length", None)
+            if getattr(alloc_site, "positions_complete", None) is False:
+                return None
+            if literal_len is None:
+                seq_stmt = getattr(alloc_site, "stmt", None)
+                if (
+                    isinstance(seq_stmt, AllocSequence)
+                    and seq_stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
+                    and not any(starred for _, starred in seq_stmt.elements)
+                ):
+                    return len(seq_stmt.elements)
+            return literal_len
 
-            new_watchers: List[Any] = []
-            produced: List[str] = []
-            for seq_obj in state.get_points_to(items_ctx):
-                if not isinstance(seq_obj, (ListObject, TupleObject)):
-                    continue
-                seq_elem_ctx = state.raw_field(scope, context, seq_obj, elem())
-                if seq_elem_ctx not in watched:
-                    watched.add(seq_elem_ctx)
-                    new_watchers.append(seq_elem_ctx)
-                alloc_site = seq_obj.alloc_site
-                literal_len = getattr(alloc_site, "literal_length", None)
-                if getattr(alloc_site, "positions_complete", None) is False:
-                    literal_len = None
-                elif literal_len is None:
-                    seq_stmt = getattr(alloc_site, "stmt", None)
-                    if (
-                        isinstance(seq_stmt, AllocSequence)
-                        and seq_stmt.kind in (ContainerKind.LIST, ContainerKind.TUPLE)
-                        and not any(starred for _, starred in seq_stmt.elements)
-                    ):
-                        literal_len = len(seq_stmt.elements)
-                pos_choices: List[List[str]] = []
-                valid_seq = True
-                max_idx = min(6, literal_len) if literal_len is not None else 6
-                for idx in range(max_idx):
+        def _refresh_seq(seq_obj: "AbstractObject", new_watchers: List[Any]) -> bool:
+            literal_len = seq_literal_len[seq_obj]
+            max_idx = min(6, literal_len) if literal_len is not None else 6
+            tracked = seq_fields[seq_obj]
+            pos_choices: List[List[str]] = []
+            valid_seq = True
+            for idx in range(max_idx):
+                if idx < len(tracked):
+                    f_ctx = tracked[idx]
+                else:
                     if literal_len is not None:
                         f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
                     else:
@@ -1258,37 +1267,122 @@ class _PrimitiveBuiltinsMixin:
                                 f_ctx = state.raw_field(scope, context, seq_obj, key(idx))
                         if f_ctx is None:
                             break
+                    tracked.append(f_ctx)
                     if f_ctx not in watched:
                         watched.add(f_ctx)
                         new_watchers.append(f_ctx)
-                    consts = sorted(
-                        {
-                            obj.value
-                            for obj in state.get_points_to(f_ctx)
-                            if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
-                        }
-                    )
-                    if not consts:
-                        valid_seq = False
-                        continue
-                    pos_choices.append(consts)
-                if not valid_seq or not pos_choices:
+                f_pts = state.get_points_to(f_ctx)
+                last_field_pts[f_ctx] = f_pts
+                consts = sorted(
+                    {
+                        obj.value
+                        for obj in f_pts
+                        if isinstance(obj, ConstantObject) and isinstance(obj.value, str)
+                    }
+                )
+                if not consts:
+                    valid_seq = False
                     continue
-                total = len(seps)
-                for choices in pos_choices:
-                    total *= len(choices)
-                    if total > 128:
-                        break
-                if total > 128:
-                    continue
-                from itertools import product
+                pos_choices.append(consts)
+            seq_pos_choices[seq_obj] = pos_choices
+            seq_valid[seq_obj] = valid_seq and bool(pos_choices)
+            return seq_valid[seq_obj]
 
-                for sep in seps:
-                    for combo in product(*pos_choices):
-                        val = sep.join(combo)
-                        if val not in emitted_values:
-                            emitted_values.add(val)
-                            produced.append(val)
+        def _emit_combos(
+            sep_list: List[str], pos_choices: List[List[str]], produced: List[str]
+        ) -> None:
+            total = len(sep_list)
+            for choices in pos_choices:
+                total *= len(choices)
+                if total > 128:
+                    return
+            for sep in sep_list:
+                for combo in product(*pos_choices):
+                    val = sep.join(combo)
+                    if val not in emitted_values:
+                        emitted_values.add(val)
+                        produced.append(val)
+
+        def emit_joined() -> None:
+            nonlocal last_recv_pts, last_items_pts
+            new_seps: List[str] = []
+            if receiver_ctx is not None:
+                recv_pts = state.get_points_to(receiver_ctx)
+                if recv_pts != last_recv_pts:
+                    recv_delta = (
+                        recv_pts - last_recv_pts
+                        if last_recv_pts is not None and recv_pts.arena is last_recv_pts.arena
+                        else recv_pts
+                    )
+                    last_recv_pts = recv_pts
+                    for obj in recv_delta:
+                        if (
+                            isinstance(obj, ConstantObject)
+                            and isinstance(obj.value, str)
+                            and obj.value not in seps
+                        ):
+                            seps.add(obj.value)
+                            new_seps.append(obj.value)
+                    new_seps.sort()
+            if not seps:
+                return
+
+            new_watchers: List[Any] = []
+            dirty_seqs: List["AbstractObject"] = []
+            items_pts = state.get_points_to(items_ctx)
+            if items_pts != last_items_pts:
+                items_delta = (
+                    items_pts - last_items_pts
+                    if last_items_pts is not None and items_pts.arena is last_items_pts.arena
+                    else items_pts
+                )
+                last_items_pts = items_pts
+                for seq_obj in items_delta:
+                    if (
+                        not isinstance(seq_obj, (ListObject, TupleObject))
+                        or seq_obj in seen_seqs_set
+                    ):
+                        continue
+                    seen_seqs_set.add(seq_obj)
+                    seen_seqs.append(seq_obj)
+                    seq_literal_len[seq_obj] = _seq_literal_len(seq_obj)
+                    seq_fields[seq_obj] = []
+                    seq_elem_ctx = state.raw_field(scope, context, seq_obj, elem())
+                    if seq_elem_ctx not in watched:
+                        watched.add(seq_elem_ctx)
+                        new_watchers.append(seq_elem_ctx)
+                    dirty_seqs.append(seq_obj)
+
+            dirty_set = set(dirty_seqs)
+            for seq_obj in seen_seqs:
+                if seq_obj in dirty_set:
+                    continue
+                if seq_literal_len[seq_obj] is None:
+                    tracked = seq_fields[seq_obj]
+                    next_idx = len(tracked)
+                    if next_idx < 6 and (
+                        (seq_obj, key(next_idx)) in state._field_ctx_cache
+                        or (seq_obj, key(next_idx)) in state._field_accesses
+                    ):
+                        dirty_seqs.append(seq_obj)
+                        dirty_set.add(seq_obj)
+                        continue
+                for f_ctx in seq_fields[seq_obj]:
+                    if state.get_points_to(f_ctx) != last_field_pts.get(f_ctx):
+                        dirty_seqs.append(seq_obj)
+                        dirty_set.add(seq_obj)
+                        break
+
+            produced: List[str] = []
+            all_seps_sorted = sorted(seps)
+            for seq_obj in dirty_seqs:
+                if _refresh_seq(seq_obj, new_watchers):
+                    _emit_combos(all_seps_sorted, seq_pos_choices[seq_obj], produced)
+            if new_seps:
+                for seq_obj in seen_seqs:
+                    if seq_obj in dirty_set or not seq_valid.get(seq_obj):
+                        continue
+                    _emit_combos(new_seps, seq_pos_choices[seq_obj], produced)
 
             if new_watchers:
                 state.dependencies.subscribe(
@@ -1595,24 +1689,22 @@ class _PrimitiveBuiltinsMixin:
                     forward_result=single_field and f_pos == 0,
                 )
 
-        def sync_templates() -> None:
-            recv = getattr(method_obj, "receiver", None)
-            if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
-                process_template(recv.value)
-            if receiver_ctx is not None:
-                for obj in state.get_points_to(receiver_ctx):
-                    if isinstance(obj, ConstantObject) and isinstance(obj.value, str):
-                        process_template(obj.value)
-
+        recv = getattr(method_obj, "receiver", None)
+        if isinstance(recv, ConstantObject) and isinstance(recv.value, str):
+            process_template(recv.value)
         if receiver_ctx is not None:
-            state.dependencies.subscribe(
+
+            def on_template_obj(obj: "AbstractObject") -> None:
+                if isinstance(obj.value, str):
+                    process_template(obj.value)
+
+            state.on_each_object(
                 ("str-format-fields", scope, context, call, method_obj),
-                (receiver_ctx,),
-                sync_templates,
-                run_initial=True,
+                receiver_ctx,
+                on_template_obj,
+                obj_types=ConstantObject,
+                immediate=True,
             )
-        else:
-            sync_templates()
 
     def _handle_string_split(
         self,

@@ -20,7 +20,17 @@ from ..constraints import (
     StoreConstraint,
     SuperResolveConstraint,
 )
-from ..heap_model import Field, attr, dict_keys, dynamic_attr, elem, elem_only, key, unknown
+from ..heap_model import (
+    Field,
+    attr,
+    dict_keys,
+    dynamic_attr,
+    elem,
+    elem_only,
+    is_dunder_name,
+    key,
+    unknown,
+)
 from ..object import (
     AllocKind,
     AllocSite,
@@ -177,13 +187,39 @@ class _ReflectionBuiltinsMixin:
 
         _STDLIB_META_MODS = frozenset({"abc", "typing", "collections.abc"})
 
+        def _is_stdlib_meta(owner_cls: ClassObject) -> bool:
+            qn = getattr(owner_cls.ir, "get_qualname", lambda: "")()
+            mod_prefix = qn.split(".", 1)[0]
+            return mod_prefix in _STDLIB_META_MODS or qn.startswith(
+                ("collections.abc.", "_collections_abc.")
+            )
+
         def _is_user_defined_hook(owner_cls: ClassObject, hook_name: str) -> bool:
             if hook_name not in owner_cls.ir.get_definitely_declared_names():
                 return False
-            qn = getattr(owner_cls.ir, "get_qualname", lambda: "")()
-            mod_prefix = qn.split(".", 1)[0]
-            return mod_prefix not in _STDLIB_META_MODS and not qn.startswith(
-                ("collections.abc.", "_collections_abc.")
+            return not _is_stdlib_meta(owner_cls)
+
+        def _wire_meta_hook(cls_obj: ClassObject, owner_cls: ClassObject, meta_field: Any) -> None:
+            tok = stable_token((tag, scope, context, call, cls_obj, owner_cls))
+            cls_holder = self._make_temp_var(f"{tag}_cls_{tok}", call)
+            cls_holder_ctx = self.state.get_variable(scope, context, cls_holder)
+            solver.handle_new_points_to(
+                cls_holder_ctx,
+                scope,
+                PointsToSet.singleton(cls_obj, arena=self.state.arena),
+            )
+            fn_var = self._make_temp_var(f"{tag}_fn_{tok}", call)
+            fn_ctx = self.state.get_variable(scope, context, fn_var)
+            self.state._add_var_points_flow(meta_field, fn_ctx)
+            solver.special_methods.schedule(
+                scope,
+                context,
+                fn_ctx,
+                (f"{tag}-meta", scope, context, call, cls_obj, owner_cls),
+                lambda _callee, ch=cls_holder: (ch, lhs_var),
+                (),
+                None,
+                call.call_site,
             )
 
         def inspect_class(cls_obj: ClassObject) -> None:
@@ -199,37 +235,46 @@ class _ReflectionBuiltinsMixin:
                 meta_ref = variant.metaclass
                 if meta_ref.kind is TypeRefKind.USER and isinstance(meta_ref.target, ClassObject):
                     meta_cls = meta_ref.target
-                    if _is_user_defined_hook(meta_cls, meta_hook):
-                        key_mc = (meta_hook, cls_obj, meta_cls)
+                    if meta_cls not in watched_variants:
+                        watched_variants.add(meta_cls)
+                        self.state.dependencies.subscribe(
+                            (f"{tag}-meta-variants", scope, context, call, meta_cls),
+                            (("class-variants", meta_cls),),
+                            sync_hooks,
+                            run_initial=False,
+                        )
+                    for owner_ref in self.state.types.mro(meta_ref):
+                        if owner_ref.kind is not TypeRefKind.USER or not isinstance(
+                            owner_ref.target, ClassObject
+                        ):
+                            continue
+                        owner_cls = owner_ref.target
+                        if _is_stdlib_meta(owner_cls):
+                            continue
+                        key_mc = (meta_hook, cls_obj, owner_cls)
                         if key_mc not in dispatched:
                             dispatched.add(key_mc)
-                            tok = stable_token((tag, scope, context, call, cls_obj, meta_cls))
-                            cls_holder = self._make_temp_var(f"{tag}_cls_{tok}", call)
-                            cls_holder_ctx = self.state.get_variable(scope, context, cls_holder)
-                            solver.handle_new_points_to(
-                                cls_holder_ctx,
-                                scope,
-                                PointsToSet.singleton(cls_obj, arena=self.state.arena),
-                            )
-                            fn_var = self._make_temp_var(f"{tag}_fn_{tok}", call)
-                            fn_ctx = self.state.get_variable(scope, context, fn_var)
                             meta_field = self.state.raw_field(
-                                meta_cls.container_scope,
-                                meta_cls.container_scope.context,
-                                meta_cls,
+                                owner_cls.container_scope,
+                                owner_cls.container_scope.context,
+                                owner_cls,
                                 attr(meta_hook),
                             )
-                            self.state._add_var_points_flow(meta_field, fn_ctx)
-                            solver.special_methods.schedule(
-                                scope,
-                                context,
-                                fn_ctx,
-                                (f"{tag}-meta", scope, context, call, cls_obj, meta_cls),
-                                lambda _callee, ch=cls_holder: (ch, lhs_var),
-                                (),
-                                None,
-                                call.call_site,
+                            self.state.dependencies.subscribe_once_nonempty(
+                                (f"{tag}-meta-watch", scope, context, call, cls_obj, owner_cls),
+                                (meta_field,),
+                                lambda co=cls_obj, oc=owner_cls, mf=meta_field: _wire_meta_hook(
+                                    co, oc, mf
+                                ),
+                                already_nonempty=not self.state.get_points_to(
+                                    meta_field
+                                ).is_empty(),
                             )
+                        try:
+                            if meta_hook in owner_cls.ir.get_definitely_declared_names():
+                                break
+                        except Exception:
+                            continue
                 for mro_ref in variant.mro:
                     if mro_ref.kind is not TypeRefKind.USER or not isinstance(
                         mro_ref.target, ClassObject
@@ -628,16 +673,30 @@ class _ReflectionBuiltinsMixin:
         emitted_names: Set[str] = set()
         emitted_unknown = False
         pending_registered = False
+        last_pts: Optional[PointsToSet] = None
 
         def emit(allow_empty: bool = False) -> bool:
-            nonlocal emitted_unknown, pending_registered
-            if self.state.get_points_to(name_ctx).is_empty() and not allow_empty:
+            nonlocal emitted_unknown, pending_registered, last_pts
+            pts = self.state.get_points_to(name_ctx)
+            if pts.is_empty():
+                if allow_empty:
+                    if not emitted_unknown and not emitted_names:
+                        emitted_unknown = True
+                        solver.add_constraint(scope, context, build_constraint(unknown()))
+                        return True
+                    return False
                 if not pending_registered:
                     pending_registered = True
                     flush_key = ("dynamic-attr-empty", op_tag, scope, context, call)
                     solver.schedule_fallback(flush_key, lambda: emit(True), stratum=1)
                 return False
-            const_names, has_non_const = self._resolve_attr_names(scope, context, name_var)
+            if pts == last_pts:
+                return False
+            delta = pts - last_pts if last_pts is not None and pts.arena is last_pts.arena else pts
+            last_pts = pts
+            const_names, has_non_const = self._resolve_attr_names(
+                scope, context, name_var, points=delta
+            )
             added = False
             for name in sorted(const_names):
                 if name in emitted_names:
@@ -645,7 +704,7 @@ class _ReflectionBuiltinsMixin:
                 emitted_names.add(name)
                 solver.add_constraint(scope, context, build_constraint(name))
                 added = True
-            if not emitted_unknown and (has_non_const or (allow_empty and not emitted_names)):
+            if not emitted_unknown and has_non_const:
                 emitted_unknown = True
                 solver.add_constraint(scope, context, build_constraint(unknown()))
                 added = True
@@ -1061,6 +1120,26 @@ class _ReflectionBuiltinsMixin:
             )
             return []
 
+        if (
+            not globals_only
+            and solver is not None
+            and target_scope is not None
+            and isinstance(target_scope.obj, ClassObject)
+        ):
+            class_obj = target_scope.obj
+            ns_var = solver._class_namespaces.get(class_obj)
+            if ns_var is not None:
+                state = solver.state
+                outer_scope = target_scope.parent or class_obj.container_scope
+                outer_ctx = outer_scope.context
+                ns_ctx = state.get_variable(outer_scope, outer_ctx, ns_var)
+                target_ctx = state.get_variable(scope, context, call.target)
+                state._add_var_points_flow(ns_ctx, target_ctx)
+                self._connect_class_namespace(
+                    outer_scope, outer_ctx, target_scope, class_obj, ns_ctx
+                )
+                return []
+
         constraints: List["Constraint"] = [
             AllocConstraint(
                 target=call.target,
@@ -1086,6 +1165,85 @@ class _ReflectionBuiltinsMixin:
             constraints.append(StoreConstraint(base=call.target, field=dict_keys(), source=key_var))
         constraints.append(ContainerPreciseConstraint(target=call.target))
         return constraints
+
+    def _connect_class_namespace(
+        self,
+        outer_scope: "Scope",
+        outer_ctx: "AbstractContext",
+        class_scope: "Scope",
+        class_obj: ClassObject,
+        ns_ctx: "Ctx[Any]",
+    ) -> None:
+        """Bridge class-body ``locals()`` writes back onto ``class_obj`` attributes."""
+        solver = self._solver
+        state = self.state
+        lex = getattr(class_scope.stmt, "lexical", None)
+        local_names = sorted(
+            name
+            for name in (getattr(lex, "locals", ()) if lex is not None else ())
+            if name.isidentifier() and not name.startswith("$")
+        )
+
+        def connect_ns(ns_obj: "AbstractObject") -> None:
+            ns_keys_ctx = state.raw_field(outer_scope, outer_ctx, ns_obj, dict_keys())
+            ns_elem_ctx = state.raw_field(outer_scope, outer_ctx, ns_obj, elem())
+            ns_elem_only_ctx = state.raw_field(outer_scope, outer_ctx, ns_obj, elem_only())
+            if local_names:
+                key_consts = [
+                    ConstantObject(
+                        outer_ctx,
+                        AllocSite.constant(name, token=("class-ns-key", name), site=class_obj.ir),
+                        name,
+                    )
+                    for name in local_names
+                ]
+                solver.handle_new_points_to(
+                    ns_keys_ctx,
+                    outer_scope,
+                    PointsToSet.from_objects(key_consts, arena=state.arena),
+                )
+                for name in local_names:
+                    state._add_var_points_flow(
+                        state.raw_field(outer_scope, outer_ctx, ns_obj, key(name)),
+                        ns_elem_ctx,
+                    )
+
+            def on_key(key_obj: "AbstractObject") -> None:
+                kv = key_obj.value
+                if not isinstance(kv, str) or not kv or kv.startswith("$"):
+                    return
+                dst_af = state.raw_field(outer_scope, outer_ctx, class_obj, attr(kv))
+                src_kf = state.raw_field(outer_scope, outer_ctx, ns_obj, key(kv))
+                state._add_var_points_flow(src_kf, dst_af)
+                if not is_dunder_name(kv):
+                    state.register_named_attr_writer(class_obj, dst_af)
+
+            state.on_each_object(
+                ("class-ns-keys", class_obj, ns_obj),
+                ns_keys_ctx,
+                on_key,
+                obj_types=ConstantObject,
+                immediate=True,
+            )
+
+            def wire_dyn() -> None:
+                dyn_field = state.activate_dynamic_attr_writer(outer_scope, outer_ctx, class_obj)
+                state._add_var_points_flow(ns_elem_only_ctx, dyn_field)
+
+            state.dependencies.subscribe_once_nonempty(
+                ("class-ns-dyn", class_obj, ns_obj),
+                (ns_elem_only_ctx,),
+                wire_dyn,
+                already_nonempty=not state.get_points_to(ns_elem_only_ctx).is_empty(),
+            )
+
+        state.on_each_object(
+            ("class-ns-alias", class_obj),
+            ns_ctx,
+            connect_ns,
+            obj_types=DictObject,
+            immediate=True,
+        )
 
     def _handle_globals(
         self, scope: "Scope", context: "AbstractContext", call: "CallConstraint"
@@ -1249,42 +1407,9 @@ class _ReflectionBuiltinsMixin:
         arg_ctx = self.state.get_variable(scope, context, call.args[0])
         target_ctx = self.state.get_variable(scope, context, call.target)
         emitted_names: Set[str] = set()
-        watched_field_objs: Set[object] = set()
+        list_objs: List[ListObject] = []
 
-        def populate_dir() -> None:
-            list_objs = [
-                obj for obj in self.state.get_points_to(target_ctx) if isinstance(obj, ListObject)
-            ]
-            if not list_objs:
-                return
-            discovered: Set[str] = set()
-            for obj in self.state.get_points_to(arg_ctx):
-                if isinstance(obj, ModuleObject):
-                    mod_scope = self.state.get_internal_scope(obj)
-                    if mod_scope is not None:
-                        discovered.update(solver._module_bound_names(mod_scope))
-                        mod_ir = getattr(mod_scope, "stmt", None)
-                        if mod_ir is not None and self.state.scope_manager is not None:
-                            canon = self.state.scope_manager.get_ir(mod_ir, "canonical_ir")
-                            subs = (
-                                canon.subscopes
-                                if canon is not None
-                                else self.state.scope_manager.get_subscopes(mod_ir)
-                            )
-                            for sub in subs:
-                                sub_name = getattr(sub, "name", None)
-                                if sub_name:
-                                    discovered.add(sub_name)
-                elif isinstance(obj, (InstanceObject, ClassObject)):
-                    if obj not in watched_field_objs:
-                        watched_field_objs.add(obj)
-                        self.state.dependencies.subscribe(
-                            ("dir-obj-fields", scope, context, call, obj),
-                            (("object-attr-fields", obj),),
-                            populate_dir,
-                            run_initial=False,
-                        )
-                    discovered.update(self.state._object_attr_fields.get(obj, ()))
+        def _publish_names(discovered: Set[str]) -> None:
             new_names = sorted(
                 n
                 for n in discovered
@@ -1293,6 +1418,8 @@ class _ReflectionBuiltinsMixin:
             if not new_names:
                 return
             emitted_names.update(new_names)
+            if not list_objs:
+                return
             const_objs = [
                 ConstantObject(
                     context,
@@ -1306,12 +1433,66 @@ class _ReflectionBuiltinsMixin:
                 list_elem = self.state.get_field(scope, context, list_obj, elem())
                 solver.handle_new_points_to(list_elem, scope, pts)
 
-        self.state.dependencies.subscribe(
-            ("dir-names", scope, context, call),
-            (arg_ctx, target_ctx),
-            populate_dir,
+        def _on_target_list(list_obj: "AbstractObject") -> None:
+            list_objs.append(list_obj)
+            if not emitted_names:
+                return
+            const_objs = [
+                ConstantObject(
+                    context,
+                    AllocSite(f"<dir-name:{n}>", AllocKind.CONSTANT),
+                    n,
+                )
+                for n in sorted(emitted_names)
+            ]
+            pts = PointsToSet.from_objects(const_objs, arena=self.state.arena)
+            list_elem = self.state.get_field(scope, context, list_obj, elem())
+            solver.handle_new_points_to(list_elem, scope, pts)
+
+        def _on_arg_obj(obj: "AbstractObject") -> None:
+            if isinstance(obj, ModuleObject):
+                mod_scope = self.state.get_internal_scope(obj)
+                if mod_scope is None:
+                    return
+                discovered: Set[str] = set(solver._module_bound_names(mod_scope))
+                mod_ir = getattr(mod_scope, "stmt", None)
+                if mod_ir is not None and self.state.scope_manager is not None:
+                    canon = self.state.scope_manager.get_ir(mod_ir, "canonical_ir")
+                    subs = (
+                        canon.subscopes
+                        if canon is not None
+                        else self.state.scope_manager.get_subscopes(mod_ir)
+                    )
+                    for sub in subs:
+                        sub_name = getattr(sub, "name", None)
+                        if sub_name:
+                            discovered.add(sub_name)
+                _publish_names(discovered)
+            elif isinstance(obj, (InstanceObject, ClassObject)):
+
+                def _sync_obj_fields(o: "AbstractObject" = obj) -> None:
+                    _publish_names(set(self.state._object_attr_fields.get(o, ())))
+
+                self.state.dependencies.subscribe(
+                    ("dir-obj-fields", scope, context, call, obj),
+                    (("object-attr-fields", obj),),
+                    _sync_obj_fields,
+                    run_initial=True,
+                )
+
+        self.state.on_each_object(
+            ("dir-targets", scope, context, call),
+            target_ctx,
+            _on_target_list,
+            obj_types=ListObject,
+            immediate=True,
         )
-        populate_dir()
+        self.state.on_each_object(
+            ("dir-args", scope, context, call),
+            arg_ctx,
+            _on_arg_obj,
+            immediate=True,
+        )
         return constraints
 
     def _handle_super(

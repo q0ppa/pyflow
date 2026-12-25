@@ -111,6 +111,7 @@ class BuiltinAPIHandler(
         self.config = config
         self._solver: Optional["PointerSolver"] = None
         self._installed_iteration_helpers: Set = set()
+        self._list_append_tail_wired: Set = set()
         self._key_comparisons = {}
         self._pending_key_probes = {}
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
@@ -437,10 +438,14 @@ class BuiltinAPIHandler(
         scope: "Scope",
         context: "AbstractContext",
         name_var: "Variable",
+        points: Optional["PointsToSet"] = None,
     ) -> Tuple[Set[str], bool]:
-        """Resolve constant attribute names from name_var points-to set."""
-        ctx_name = self.state.get_variable(scope, context, name_var)
-        name_pts = self.state.get_points_to(ctx_name)
+        """Resolve constant attribute names from name_var points-to set (or delta)."""
+        if points is None:
+            ctx_name = self.state.get_variable(scope, context, name_var)
+            name_pts = self.state.get_points_to(ctx_name)
+        else:
+            name_pts = points
         const_names: Set[str] = set()
         has_non_const = False
         for obj in name_pts:
@@ -448,7 +453,7 @@ class BuiltinAPIHandler(
                 const_names.add(obj.value)
             else:
                 has_non_const = True
-        if len(name_pts) == 0:
+        if points is None and len(name_pts) == 0:
             has_non_const = True
         return const_names, has_non_const
 
@@ -500,12 +505,19 @@ class BuiltinAPIHandler(
             else:
                 continue
 
+            extra_args_list: List["Variable"] = []
             if hook.extra_args_from == "rest":
-                extra_args = call.args[1:]
+                extra_args_list.extend(call.args[1:])
             elif hook.extra_args_from == "arg0":
-                extra_args = (call.args[0],) if call.args else ()
-            else:
-                extra_args = ()
+                if call.args:
+                    extra_args_list.append(call.args[0])
+            if hook.extra_kw_names:
+                kw_lookup = {k: v for k, v in call.kwargs if k is not None}
+                for extra_kw in hook.extra_kw_names:
+                    extra_val = kw_lookup.get(extra_kw)
+                    if extra_val is not None:
+                        extra_args_list.append(extra_val)
+            extra_args = tuple(extra_args_list)
 
             for recv_var in receivers:
                 if hook.truth_protocol:
@@ -547,6 +559,10 @@ class BuiltinAPIHandler(
                 and self._infer_container_type(method_obj.receiver) == "list"
                 and method_obj.receiver_var is not None
             ):
+                if method_obj.method_name == "clear":
+                    self._mark_receiver_list_length_mutated(
+                        scope, context, method_obj.receiver_var, call
+                    )
                 return self._demote_positional_list(scope, context, call, method_obj.receiver_var)
             return []
 
