@@ -48,7 +48,7 @@ from ..object import (
     TupleObject,
 )
 from ..pointer_flow_graph import NormalNode, PointerFlowEdge, PointerFlowKind, PointerFlowNode
-from ..points_to_set import PointsToSet
+from ..points_to_set import PointsToSet, _make_pts
 from ..stable_key import stable_token
 from ..variable import FieldAccess, Variable, VariableKind
 
@@ -66,7 +66,13 @@ from .structures import (
 _PRECISE_POSITIONS = frozenset(str(i) for i in range(SEQUENCE_POSITION_LIMIT))
 _TRACEBACK_FIELDS = frozenset({"__traceback__", "tb_frame", "tb_next"})
 _DICT_KEYS_FIELD = dict_keys()
-_FAST_VAR_KINDS = frozenset({VariableKind.LOCAL, VariableKind.PARAMETER, VariableKind.TEMPORARY})
+_FIELD_KIND_ATTR = FieldKind.ATTRIBUTE
+_FIELD_KIND_DICT_KEYS = FieldKind.DICT_KEYS
+_VAR_KIND_LOCAL = VariableKind.LOCAL
+_VAR_KIND_PARAM = VariableKind.PARAMETER
+_VAR_KIND_TEMP = VariableKind.TEMPORARY
+_VAR_KIND_GLOBAL = VariableKind.GLOBAL
+_FAST_VAR_KINDS = frozenset({_VAR_KIND_LOCAL, _VAR_KIND_PARAM, _VAR_KIND_TEMP})
 _REACHABLE_SRC_TAG = object()
 
 
@@ -190,7 +196,12 @@ class _FieldsAndVarsStateMixin:
         if key in self._populated_protocol_fields:
             callback()
             return
-        self._protocol_field_listeners[key].append(callback)
+        listeners = self._protocol_field_listeners
+        bucket = listeners.get(key)
+        if bucket is None:
+            listeners[key] = [callback]
+        else:
+            bucket.append(callback)
 
     def set_points_to(self, var: Union["Ctx[Any]", "PointerFlowNode"], pts: PointsToSet) -> bool:
         """Set points-to set for variable.
@@ -204,48 +215,76 @@ class _FieldsAndVarsStateMixin:
         Returns:
             True if points-to set changed
         """
-        if pts.arena is not self.arena:
-            pts = pts.rebase(self.arena)
-        old_pts = self._env.get(var)
+        arena = self.arena
+        if pts.arena is not arena:
+            pts = pts.rebase(arena)
+        p_om = pts.objs_mask
+        p_cm = pts.classmethods_mask
+        p_im = pts.instancemethods_mask
+        env = self._env
+        old_pts = env.get(var)
+        is_normal = type(var) is NormalNode
         if old_pts is None:
-            if pts.is_empty():
+            if not (p_om or p_cm or p_im):
                 return False
-            if type(var) is NormalNode:
-                var_pts = self._env.get(var.var)
+            if is_normal:
+                var_pts = env.get(var.var)
                 if var_pts is not None:
                     self._normal_nodes.setdefault(var.var, var)
                     old_pts = var_pts
         if old_pts is None:
-            self._env[var] = pts
+            env[var] = pts
             new_pts = pts
+        elif old_pts is pts:
+            if is_normal and var not in env:
+                env[var] = old_pts
+            return False
+        elif old_pts.arena is arena:
+            o_om = old_pts.objs_mask
+            o_cm = old_pts.classmethods_mask
+            o_im = old_pts.instancemethods_mask
+            if not ((p_om & ~o_om) | (p_cm & ~o_cm) | (p_im & ~o_im)):
+                if is_normal and var not in env:
+                    env[var] = old_pts
+                return False
+            if not ((o_om & ~p_om) | (o_cm & ~p_cm) | (o_im & ~p_im)):
+                new_pts = pts
+            else:
+                new_pts = _make_pts(o_om | p_om, o_cm | p_cm, o_im | p_im, arena)
+            env[var] = new_pts
         else:
             new_pts = old_pts.union(pts)
             if new_pts == old_pts:
-                if type(var) is NormalNode and var not in self._env:
-                    self._env[var] = old_pts
+                if is_normal and var not in env:
+                    env[var] = old_pts
                 return False
-            self._env[var] = new_pts
+            env[var] = new_pts
 
-        raw_var = var.var if type(var) is NormalNode else var
-        if self._points_to_rel.needs_write_tracking:
-            self._points_to_rel.record_write(raw_var, new_pts, old_pts)
-        super_mask = self.arena.super_mask
+        raw_var = var.var if is_normal else var
+        rel = self._points_to_rel
+        if rel.needs_write_tracking:
+            rel.record_write(raw_var, new_pts, old_pts)
+        super_mask = arena.super_mask
         if super_mask and (new_pts.objs_mask & super_mask):
             self._super_vars.add(raw_var)
 
         deps = self.dependencies
-        if raw_var in deps._by_source or raw_var in deps._once_by_source:
-            deps.notify_growth(raw_var)
-        if var is not raw_var and (var in deps._by_source or var in deps._once_by_source):
-            deps.notify_growth(var)
+        by_source = deps._by_source
+        once_by_source = deps._once_by_source
+        if by_source or once_by_source:
+            if raw_var in by_source or raw_var in once_by_source:
+                deps.notify_growth(raw_var)
+            if is_normal and (var in by_source or var in once_by_source):
+                deps.notify_growth(var)
         if type(raw_var) is Ctx and type(raw_var.content) is FieldAccess:
             self._notify_field_population(raw_var.content)
 
         # Debug monitoring
-        if self._debug_monitor and self._debug_monitor.enabled:
+        debug_monitor = self._debug_monitor
+        if debug_monitor and debug_monitor.enabled:
             diff = new_pts - old_pts if old_pts is not None else new_pts
             added_objs = [str(obj) for obj in diff]
-            self._debug_monitor.record_points_to_update(
+            debug_monitor.record_points_to_update(
                 variable_str=str(var),
                 old_size=len(old_pts) if old_pts is not None else 0,
                 new_size=len(new_pts),
@@ -580,25 +619,36 @@ class _FieldsAndVarsStateMixin:
     def record_object_attr_field(self, obj: "AbstractObject", field: "Field") -> None:
         """Index a concrete attribute field on ``obj`` and notify listeners."""
         kind = field.kind
-        if kind is FieldKind.ATTRIBUTE:
+        if kind is _FIELD_KIND_ATTR:
             name = field.name
             if name in _TRACEBACK_FIELDS:
                 self._connect_traceback_field(obj, field)
             if (
                 name
                 and field is not _DYNAMIC_ATTR_FIELD
+                and name[0] != "$"
                 and name != "<unknown>"
-                and not name.startswith("$")
-                and not name.startswith("__pyflow_comp_")
+                and (name[0] != "_" or not name.startswith("__pyflow_comp_"))
             ):
-                attrs = self._object_attr_fields[obj]
-                if name not in attrs:
+                attr_fields = self._object_attr_fields
+                attrs = attr_fields.get(obj)
+                if attrs is None:
+                    attr_fields[obj] = {name}
+                    new_name = True
+                elif name not in attrs:
                     attrs.add(name)
+                    new_name = True
+                else:
+                    new_name = False
+                if new_name:
                     deps = self.dependencies
-                    dep_key = ("object-attr-fields", obj)
-                    if dep_key in deps._by_source or dep_key in deps._once_by_source:
-                        deps.notify_growth(dep_key)
-        elif kind is FieldKind.DICT_KEYS and isinstance(obj, (InstanceObject, FunctionObject)):
+                    by_source = deps._by_source
+                    once_by_source = deps._once_by_source
+                    if by_source or once_by_source:
+                        dep_key = ("object-attr-fields", obj)
+                        if dep_key in by_source or dep_key in once_by_source:
+                            deps.notify_growth(dep_key)
+        elif kind is _FIELD_KIND_DICT_KEYS and isinstance(obj, (InstanceObject, FunctionObject)):
             self._publish_attr_keys(
                 obj, self._field_ctx_cache[(obj, field)], self._named_attr_writers.get(obj, ())
             )
@@ -609,36 +659,99 @@ class _FieldsAndVarsStateMixin:
         var_kind = var.kind
         var_name = var.name
         ssa_version = var.ssa_version
-        if ssa_version is None and not var_name.startswith("$const"):
-            if var_kind in _FAST_VAR_KINDS:
-                owner_scope = scope
-                owner_context = context
-                ctx_key = (context, scope)
-            elif var_kind is VariableKind.GLOBAL:
-                owner_scope = scope.module
-                owner_context = owner_scope.context
-                ctx_key = (owner_scope,)
-            else:
-                ctx_key = None
-            if ctx_key is not None:
-                registers = self._heap.heap.get(ctx_key)
-                if registers is not None:
-                    cvar = registers.get(var_name)
-                    if cvar is not None:
-                        return cvar
-                resolved_var = (
-                    var
-                    if type(var) is Variable
-                    else self._variable_factory.make_variable(var_name, var_kind)
-                )
-                cvar = Ctx(owner_context, owner_scope, resolved_var)
-                if not create:
-                    return cvar
-                if registers is None:
-                    self._heap.heap[ctx_key] = {var_name: cvar}
+        if ssa_version is None:
+            if not var_name or var_name[0] != "$" or var_name[:6] != "$const":
+                if (
+                    var_kind is _VAR_KIND_LOCAL
+                    or var_kind is _VAR_KIND_PARAM
+                    or var_kind is _VAR_KIND_TEMP
+                ):
+                    ctx_key = (context, scope)
+                    heap_dict = self._heap.heap
+                    registers = heap_dict.get(ctx_key)
+                    if registers is not None:
+                        cvar = registers.get(var_name)
+                        if cvar is not None:
+                            return cvar
+                    owner_scope = scope
+                    owner_context = context
+                elif var_kind is _VAR_KIND_GLOBAL:
+                    owner_scope = scope.module
+                    ctx_key = (owner_scope,)
+                    heap_dict = self._heap.heap
+                    registers = heap_dict.get(ctx_key)
+                    if registers is not None:
+                        cvar = registers.get(var_name)
+                        if cvar is not None:
+                            return cvar
+                    owner_context = owner_scope.context
                 else:
-                    registers[var_name] = cvar
+                    ctx_key = None
+                if ctx_key is not None:
+                    resolved_var = (
+                        var
+                        if type(var) is Variable
+                        else self._variable_factory.make_variable(var_name, var_kind)
+                    )
+                    cvar = Ctx(owner_context, owner_scope, resolved_var)
+                    if not create:
+                        return cvar
+                    if registers is None:
+                        heap_dict[ctx_key] = {var_name: cvar}
+                    else:
+                        registers[var_name] = cvar
+                    return cvar
+        elif (
+            var_kind is _VAR_KIND_LOCAL or var_kind is _VAR_KIND_PARAM or var_kind is _VAR_KIND_TEMP
+        ):
+            ctx_key = (context, scope)
+            reg_key = (var_name, ssa_version)
+            heap_dict = self._heap.heap
+            registers = heap_dict.get(ctx_key)
+            if registers is not None:
+                cvar = registers.get(reg_key)
+                if cvar is not None:
+                    return cvar
+            resolved_var = (
+                var
+                if type(var) is Variable
+                else self._variable_factory.make_variable(
+                    var_name, var_kind, ssa_version=ssa_version
+                )
+            )
+            cvar = Ctx(context, scope, resolved_var)
+            if not create:
                 return cvar
+            if registers is None:
+                heap_dict[ctx_key] = {reg_key: cvar}
+            else:
+                registers[reg_key] = cvar
+            return cvar
+        elif var_kind is _VAR_KIND_GLOBAL:
+            owner_scope = scope.module
+            ctx_key = (owner_scope,)
+            reg_key = (var_name, ssa_version)
+            heap_dict = self._heap.heap
+            registers = heap_dict.get(ctx_key)
+            if registers is not None:
+                cvar = registers.get(reg_key)
+                if cvar is not None:
+                    return cvar
+            resolved_var = (
+                var
+                if type(var) is Variable
+                else self._variable_factory.make_variable(
+                    var_name, var_kind, ssa_version=ssa_version
+                )
+            )
+            cvar = Ctx(owner_scope.context, owner_scope, resolved_var)
+            if not create:
+                return cvar
+            if registers is None:
+                heap_dict[ctx_key] = {reg_key: cvar}
+            else:
+                registers[reg_key] = cvar
+            return cvar
 
         owner_scope = scope
         owner_context = context

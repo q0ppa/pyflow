@@ -16,8 +16,12 @@ from typing import (
     TYPE_CHECKING,
 )
 
+from ..points_to_set import _make_pts
+
 if TYPE_CHECKING:
     from ..points_to_set import PointsToSet
+
+_MISSING = object()
 
 __all__ = [
     "FactCursor",
@@ -276,10 +280,11 @@ class RelationMap(dict, RelationTable):
         return len(self._history_keys)
 
     def _put_internal(self, key: Any, value: Any, *, external: bool) -> Tuple[Any, bool]:
-        if key in self:
-            old_val = dict.__getitem__(self, key)
-            if self._merge_fn is not None:
-                merged, changed = self._merge_fn(old_val, value)
+        old_val = dict.get(self, key, _MISSING)
+        if old_val is not _MISSING:
+            merge_fn = self._merge_fn
+            if merge_fn is not None:
+                merged, changed = merge_fn(old_val, value)
                 if not changed:
                     return old_val, False
                 new_val = merged
@@ -294,12 +299,15 @@ class RelationMap(dict, RelationTable):
             self._history_keys.append(key)
         if self._track_local and not external:
             self._local_keys.add(key)
-        self._bump_epoch()
+        store = self._store
+        if store is not None:
+            store._epoch += 1
         return new_val, True
 
     def put(self, key: Any, value: Any) -> bool:
         """Insert or join ``key -> value``, returning True iff the stored value changed."""
-        external = self._in_external_hydrate
+        store = self._store
+        external = store is not None and store._in_external_hydrate > 0
         new_val, changed = self._put_internal(key, value, external=external)
         if changed and not external and self._subscribers:
             self.notify_subscribers({key: new_val})
@@ -309,8 +317,9 @@ class RelationMap(dict, RelationTable):
         self.put(key, value)
 
     def setdefault(self, key: Any, default: Any = None) -> Any:
-        if key in self:
-            return dict.__getitem__(self, key)
+        val = dict.get(self, key, _MISSING)
+        if val is not _MISSING:
+            return val
         self.put(key, default)
         return dict.__getitem__(self, key)
 
@@ -318,7 +327,8 @@ class RelationMap(dict, RelationTable):
         items = dict(*args, **kwargs)
         if not items:
             return
-        external = self._in_external_hydrate
+        store = self._store
+        external = store is not None and store._in_external_hydrate > 0
         changed_map: Dict[Any, Any] = {}
         for key, value in items.items():
             new_val, changed = self._put_internal(key, value, external=external)
@@ -556,20 +566,27 @@ class RelationMultiMap(dict, RelationTable):
         return bucket
 
     def _record_added(self, key: Any, added: Iterable[Any]) -> None:
-        added_list = list(added)
-        if not added_list:
+        added_seq = added if isinstance(added, (list, tuple)) else tuple(added)
+        n = len(added_seq)
+        if not n:
             return
         if self._track_history:
-            for val in added_list:
-                self._history.append((key, val))
-        external = self._in_external_hydrate
+            if n == 1:
+                self._history.append((key, added_seq[0]))
+            else:
+                self._history.extend((key, val) for val in added_seq)
+        store = self._store
+        external = store is not None and store._in_external_hydrate > 0
         if self._track_local and not external:
-            for val in added_list:
-                self._local_items.append((key, val))
-        self._bump_epoch()
+            if n == 1:
+                self._local_items.append((key, added_seq[0]))
+            else:
+                self._local_items.extend((key, val) for val in added_seq)
+        if store is not None:
+            store._epoch += 1
         if not external and self._subscribers:
             self.notify_subscribers(
-                {key: tuple(added_list) if self.ordered else frozenset(added_list)}
+                {key: tuple(added_seq) if self.ordered else frozenset(added_seq)}
             )
 
     def add(self, key: Any, value: Any) -> bool:
@@ -713,11 +730,12 @@ class RelationSeq(list, RelationTable):
     def append_item(self, item: Any) -> bool:
         """Append ``item`` (respecting ``dedup``) and return True if inserted."""
         if self.dedup:
-            if item in self._seen:
+            seen = self._seen
+            if item in seen:
                 return False
-            self._seen.add(item)
+            seen.add(item)
         list.append(self, item)
-        if self._track_history or self._track_local or self._subscribers:
+        if self.needs_write_tracking:
             store = self._store
             external = store is not None and store._in_external_hydrate > 0
             if self._track_local and not external:
@@ -821,6 +839,8 @@ class PointsToRelation(RelationTable):
         self._journal: List[Tuple[Any, Optional["PointsToSet"]]] = []
         self._dirty_local_keys: Set[Any] = set()
         self._hydrated: Dict[Any, "PointsToSet"] = {}
+        self._local_delta_cache: Optional[Dict[Any, "PointsToSet"]] = None
+        self._local_delta_pending: Set[Any] = set()
 
     def enable_history_tracking(self) -> None:
         if self._track_history:
@@ -844,9 +864,12 @@ class PointsToRelation(RelationTable):
         replace: bool = False,
     ) -> None:
         """Record a mutation already committed to ``self.data``."""
-        external = self._in_external_hydrate
+        store = self._store
+        external = store is not None and store._in_external_hydrate > 0
         if self._track_local and not external:
             self._dirty_local_keys.add(raw_var)
+            if self._local_delta_cache is not None:
+                self._local_delta_pending.add(raw_var)
         diff: Optional["PointsToSet"] = None
         if self._track_history or (not external and self._subscribers):
             if replace or old_pts is None:
@@ -855,57 +878,109 @@ class PointsToRelation(RelationTable):
                 diff = new_pts - old_pts
         if self._track_history:
             self._journal.append((raw_var, None if replace else diff))
-        self._bump_epoch()
+        if store is not None:
+            store._epoch += 1
         if not external and self._subscribers and diff is not None and not diff.is_empty():
             self.notify_subscribers({raw_var: diff})
 
     def record_hydrated_baseline(self, key: Any, pts: "PointsToSet") -> None:
         prev = self._hydrated.get(key)
         self._hydrated[key] = pts if prev is None else prev.union(pts)
+        if self._local_delta_cache is not None and key in self._dirty_local_keys:
+            self._local_delta_pending.add(key)
 
     def record_hydrated_batch(self, mapping: Dict[Any, "PointsToSet"]) -> None:
         self._hydrated.update(mapping)
+        if self._local_delta_cache is not None and self._dirty_local_keys:
+            dirty = self._dirty_local_keys
+            if len(mapping) <= len(dirty):
+                for key in mapping:
+                    if key in dirty:
+                        self._local_delta_pending.add(key)
+            else:
+                for key in dirty:
+                    if key in mapping:
+                        self._local_delta_pending.add(key)
+
+    @staticmethod
+    def _compute_local_delta(key: Any, env_get: Any, hyd_get: Any) -> Optional["PointsToSet"]:
+        pts = env_get(key)
+        if pts is None:
+            return None
+        prev_pts = hyd_get(key)
+        if prev_pts is None:
+            if pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask:
+                return pts
+            return None
+        if pts is prev_pts:
+            return None
+        if pts.arena is prev_pts.arena:
+            om = pts.objs_mask & ~prev_pts.objs_mask
+            cm = pts.classmethods_mask & ~prev_pts.classmethods_mask
+            im = pts.instancemethods_mask & ~prev_pts.instancemethods_mask
+            if om or cm or im:
+                return _make_pts(om, cm, im, pts.arena)
+            return None
+        delta = pts - prev_pts
+        return None if delta.is_empty() else delta
 
     def iter_local_deltas(self, empty_pts: "PointsToSet") -> List[Tuple[Any, "PointsToSet"]]:
         """Yield ``(key, delta_pts)`` for locally modified keys minus hydrated baseline."""
         dirty = self._dirty_local_keys
         if not dirty:
             return []
+        cache = self._local_delta_cache
         env_get = self.data.get
         hydrated = self._hydrated
-        deltas: List[Tuple[Any, "PointsToSet"]] = []
-        deltas_append = deltas.append
+        if cache is not None:
+            pending = self._local_delta_pending
+            if pending:
+                hyd_get = hydrated.get
+                for key in pending:
+                    if key not in dirty:
+                        continue
+                    delta = self._compute_local_delta(key, env_get, hyd_get)
+                    if delta is None:
+                        cache.pop(key, None)
+                    else:
+                        cache[key] = delta
+                pending.clear()
+            return list(cache.items())
+
+        cache = {}
         if not hydrated:
             for key in dirty:
                 pts = env_get(key)
                 if pts is not None and (
                     pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask
                 ):
-                    deltas_append((key, pts))
-            return deltas
-        hyd_get = hydrated.get
-        for key in dirty:
-            pts = env_get(key)
-            if pts is None:
-                continue
-            prev_pts = hyd_get(key)
-            if prev_pts is None:
-                if pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask:
-                    deltas_append((key, pts))
-                continue
-            if pts is prev_pts:
-                continue
-            if pts.arena is prev_pts.arena:
-                om = pts.objs_mask & ~prev_pts.objs_mask
-                cm = pts.classmethods_mask & ~prev_pts.classmethods_mask
-                im = pts.instancemethods_mask & ~prev_pts.instancemethods_mask
-                if om or cm or im:
-                    deltas_append((key, type(pts)(om, cm, im, pts.arena)))
-                continue
-            delta = pts - prev_pts
-            if not delta.is_empty():
-                deltas_append((key, delta))
-        return deltas
+                    cache[key] = pts
+        else:
+            hyd_get = hydrated.get
+            for key in dirty:
+                pts = env_get(key)
+                if pts is None:
+                    continue
+                prev_pts = hyd_get(key)
+                if prev_pts is None:
+                    if pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask:
+                        cache[key] = pts
+                    continue
+                if pts is prev_pts:
+                    continue
+                if pts.arena is prev_pts.arena:
+                    om = pts.objs_mask & ~prev_pts.objs_mask
+                    cm = pts.classmethods_mask & ~prev_pts.classmethods_mask
+                    im = pts.instancemethods_mask & ~prev_pts.instancemethods_mask
+                    if om or cm or im:
+                        cache[key] = _make_pts(om, cm, im, pts.arena)
+                    continue
+                delta = pts - prev_pts
+                if not delta.is_empty():
+                    cache[key] = delta
+        self._local_delta_cache = cache
+        self._local_delta_pending.clear()
+        return list(cache.items())
 
     def snapshot_since(self, cursor: int) -> Tuple[Dict[Any, "PointsToSet"], int]:
         if not self._track_history:
@@ -956,6 +1031,11 @@ class PointsToRelation(RelationTable):
                 if self._track_history:
                     self._journal.append((key, diff))
         if added_map:
+            if self._local_delta_cache is not None:
+                dirty = self._dirty_local_keys
+                for key in added_map:
+                    if key in dirty:
+                        self._local_delta_pending.add(key)
             self._bump_epoch()
         return added_map, bool(added_map)
 

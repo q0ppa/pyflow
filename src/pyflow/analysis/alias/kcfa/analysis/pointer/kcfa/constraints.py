@@ -885,12 +885,15 @@ class ConstraintManager:
         Returns:
             True if constraint was new (not duplicate)
         """
-        if (scope, constraint) in self._constraints:
+        pair = (scope, constraint)
+        constraints = self._constraints
+        before = len(constraints)
+        constraints.add(pair)
+        if len(constraints) == before:
             return False
 
-        self._constraints.add((scope, constraint))
-        self._by_variable[var].append((scope, constraint))
-        self._by_type[type(constraint)].append((scope, constraint))
+        self._by_variable[var].append(pair)
+        self._by_type[type(constraint)].append(pair)
 
         return True
 

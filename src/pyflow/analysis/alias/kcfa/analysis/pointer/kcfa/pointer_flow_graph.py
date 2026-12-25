@@ -56,6 +56,9 @@ class PointerFlowKind(Enum):
     INSTANCE = "instance"
 
 
+_NORMAL_KIND = PointerFlowKind.NORMAL
+
+
 @dataclass(frozen=True, eq=False)
 class PointerFlowEdge:
     """A directed, typed points-to flow between two graph nodes.
@@ -394,27 +397,33 @@ class PointerFlowGraph:
 
     def add_edge(self, edge: PointerFlowEdge) -> bool:
         """Add ``edge`` and return whether it was new to the graph."""
-        if edge in self.edges:
+        edges = self.edges
+        before = len(edges)
+        edges.add(edge)
+        if len(edges) == before:
             return False
-        self.edges.add(edge)
         src = edge.source
         tgt = edge.target
-        succ_set = self.succs.get(src)
+        nodes = self.nodes
+        succs = self.succs
+        succ_set = succs.get(src)
         if succ_set is None:
-            self.succs[src] = {edge}
+            succs[src] = {edge}
+            nodes.add(src)
         else:
             succ_set.add(edge)
-        pred_set = self.preds.get(tgt)
+        preds = self.preds
+        pred_set = preds.get(tgt)
         if pred_set is None:
-            self.preds[tgt] = {edge}
+            preds[tgt] = {edge}
+            nodes.add(tgt)
         else:
             pred_set.add(edge)
-        self.nodes.add(src)
-        self.nodes.add(tgt)
-        if edge.kind is PointerFlowKind.NORMAL and type(tgt) is NormalNode:
-            normal_set = self._normal_succs.get(src)
+        if edge.kind is _NORMAL_KIND and type(tgt) is NormalNode:
+            normal_succs = self._normal_succs
+            normal_set = normal_succs.get(src)
             if normal_set is None:
-                self._normal_succs[src] = {tgt}
+                normal_succs[src] = {tgt}
             else:
                 normal_set.add(tgt)
             if type(src) is NormalNode:

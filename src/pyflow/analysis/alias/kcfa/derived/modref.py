@@ -112,6 +112,13 @@ class ModRefQuery:
         for scope, obj in relations.allocation_origins():
             self.allocators[obj].add(scope)
         self._fields = defaultdict(list)
+        self._single_root_paths_cache: dict[
+            AbstractObject, dict[AbstractObject, tuple[str, ...]]
+        ] = {}
+        self._multi_root_paths_cache: dict[
+            tuple[AbstractObject, ...], dict[AbstractObject, tuple[str, ...]]
+        ] = {}
+        self._max_multi_paths_cache = 512
         self._regs = defaultdict(set)
         self.scopes = set()
         self._bindings = defaultdict(set)
@@ -313,17 +320,48 @@ class ModRefQuery:
             return False
         return None
 
-    def paths(self, roots: Iterable[AbstractObject]) -> dict[AbstractObject, tuple[str, ...]]:
-        """One shortest path per object, including roots. Cycles terminate."""
-        paths = {root: () for root in sorted(roots, key=str)}
+    def _bfs_paths(
+        self, ordered_roots: tuple[AbstractObject, ...]
+    ) -> dict[AbstractObject, tuple[str, ...]]:
+        paths = {root: () for root in ordered_roots}
         todo = deque(paths)
+        fields_get = self._fields.get
         while todo:
             owner = todo.popleft()
-            for _, label, child in self._fields.get(owner, ()):
+            owner_path = paths[owner]
+            for _, label, child in fields_get(owner, ()):
                 if child not in paths:
-                    paths[child] = paths[owner] + (label,)
+                    paths[child] = owner_path + (label,)
                     todo.append(child)
         return paths
+
+    def paths(self, roots: Iterable[AbstractObject]) -> dict[AbstractObject, tuple[str, ...]]:
+        """One shortest path per object, including roots. Cycles terminate."""
+        if not isinstance(roots, (list, tuple, set, frozenset)):
+            roots = tuple(roots)
+        if not roots:
+            return {}
+        if len(roots) == 1:
+            root = roots[0] if isinstance(roots, (list, tuple)) else next(iter(roots))
+            cached = self._single_root_paths_cache.get(root)
+            if cached is None:
+                cached = self._bfs_paths((root,))
+                self._single_root_paths_cache[root] = cached
+            return dict(cached)
+        ordered = tuple(dict.fromkeys(sorted(roots, key=str)))
+        if len(ordered) == 1:
+            root = ordered[0]
+            cached = self._single_root_paths_cache.get(root)
+            if cached is None:
+                cached = self._bfs_paths(ordered)
+                self._single_root_paths_cache[root] = cached
+            return dict(cached)
+        cached = self._multi_root_paths_cache.get(ordered)
+        if cached is None:
+            cached = self._bfs_paths(ordered)
+            if len(self._multi_root_paths_cache) < self._max_multi_paths_cache:
+                self._multi_root_paths_cache[ordered] = cached
+        return dict(cached)
 
     def reachable_objects(self, roots):
         return frozenset(self.paths(roots))

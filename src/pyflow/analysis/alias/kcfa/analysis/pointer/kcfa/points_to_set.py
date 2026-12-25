@@ -11,8 +11,8 @@ clients can still be combined because operations transparently rebase the
 right-hand operand into the left-hand arena.
 """
 
-from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .object import AbstractObject, ClassObject, InstanceObject, MethodObject
@@ -86,6 +86,7 @@ class AnalysisArena:
         self._obj_to_id: Dict["AbstractObject", int] = {}
         self._id_to_obj: List["AbstractObject"] = []
         self._summarized_ids: List[int] = []
+        self._singletons: List[Optional["PointsToSet"]] = []
         # Bitset of interned function/method objects.  Method rebinding checks
         # this before scanning a points-to set, which keeps class lookups cheap
         # on large programs where most objects are not callables.
@@ -104,6 +105,7 @@ class AnalysisArena:
         self._obj_to_id[obj] = object_id
         self._id_to_obj.append(obj)
         self._summarized_ids.append(-1)
+        self._singletons.append(None)
         bit = 1 << object_id
         func_t, method_t, super_t, callable_targets, _summarize = _get_arena_object_types()
         if isinstance(obj, func_t):
@@ -174,7 +176,7 @@ class AnalysisArena:
             and new_im == pts.instancemethods_mask
         ):
             return pts
-        return PointsToSet(new_objs, new_cm, new_im, self)
+        return _make_pts(new_objs, new_cm, new_im, self)
 
     def object_at(self, object_id: int) -> "AbstractObject":
         return self._id_to_obj[object_id]
@@ -217,7 +219,24 @@ def _iter_masks(
         mask ^= least
 
 
-@dataclass(frozen=True, repr=False, eq=False)
+_EMPTY_FROZENSET: FrozenSet[Any] = frozenset()
+
+
+def _frozenset_for_mask(id_to_obj: List["AbstractObject"], mask: int) -> FrozenSet[Any]:
+    if not mask:
+        return _EMPTY_FROZENSET
+    if (mask & (mask - 1)) == 0:
+        return frozenset((id_to_obj[mask.bit_length() - 1],))
+    items = []
+    append = items.append
+    while mask:
+        least = mask & -mask
+        append(id_to_obj[least.bit_length() - 1])
+        mask ^= least
+    return frozenset(items)
+
+
+@dataclass(frozen=True, repr=False, eq=False, slots=True)
 class PointsToSet:
     """Immutable bitset-backed set of abstract objects.
 
@@ -229,6 +248,9 @@ class PointsToSet:
     classmethods_mask: int
     instancemethods_mask: int
     arena: Optional[AnalysisArena] = None
+    _iter_tuple: Optional[Tuple["AbstractObject", ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.is_empty() and self.arena is None:
@@ -238,46 +260,75 @@ class PointsToSet:
     def empty(arena: Optional[AnalysisArena] = None) -> "PointsToSet":
         if arena is None:
             return _EMPTY_PTS
-        return PointsToSet(0, 0, 0, arena)
+        return _make_pts(0, 0, 0, arena)
 
     @staticmethod
     def singleton(
         obj: "AbstractObject",
         arena: Optional[AnalysisArena] = None,
     ) -> "PointsToSet":
-        method_object_type = _get_method_object_type()
-        owner = arena if arena is not None else AnalysisArena()
-        bit = 1 << owner.intern(obj)
-        if isinstance(obj, method_object_type):
-            if obj.alloc_site.stmt.is_class_method:
-                return PointsToSet(0, bit, 0, owner)
-            return PointsToSet(0, 0, bit, owner)
-        return PointsToSet(bit, 0, 0, owner)
+        if arena is None:
+            owner = AnalysisArena()
+            object_id = owner.intern(obj)
+            singletons = owner._singletons
+        else:
+            owner = arena
+            object_id = owner._obj_to_id.get(obj)
+            if object_id is None:
+                object_id = owner.intern(obj)
+                singletons = owner._singletons
+            else:
+                singletons = owner._singletons
+                cached = singletons[object_id]
+                if cached is not None:
+                    return cached
+        bit = 1 << object_id
+        if owner._classmethod_mask & bit:
+            pts = _make_pts(0, bit, 0, owner)
+        elif owner._instancemethod_mask & bit:
+            pts = _make_pts(0, 0, bit, owner)
+        else:
+            pts = _make_pts(bit, 0, 0, owner)
+        singletons[object_id] = pts
+        return pts
 
     @staticmethod
     def from_objects(
         objs: Iterable["AbstractObject"],
         arena: Optional[AnalysisArena] = None,
     ) -> "PointsToSet":
-        method_object_type = _get_method_object_type()
         owner = arena
         objs_mask = 0
         classmethods_mask = 0
         instancemethods_mask = 0
-        for obj in objs:
-            if owner is None:
-                owner = AnalysisArena()
-            bit = 1 << owner.intern(obj)
-            if isinstance(obj, method_object_type):
-                if obj.alloc_site.stmt.is_class_method:
+        if owner is not None:
+            obj_to_id = owner._obj_to_id
+            intern = owner.intern
+            for obj in objs:
+                oid = obj_to_id.get(obj)
+                if oid is None:
+                    oid = intern(obj)
+                bit = 1 << oid
+                if owner._classmethod_mask & bit:
                     classmethods_mask |= bit
-                else:
+                elif owner._instancemethod_mask & bit:
                     instancemethods_mask |= bit
-            else:
-                objs_mask |= bit
+                else:
+                    objs_mask |= bit
+        else:
+            for obj in objs:
+                if owner is None:
+                    owner = AnalysisArena()
+                bit = 1 << owner.intern(obj)
+                if owner._classmethod_mask & bit:
+                    classmethods_mask |= bit
+                elif owner._instancemethod_mask & bit:
+                    instancemethods_mask |= bit
+                else:
+                    objs_mask |= bit
         if not (objs_mask or classmethods_mask or instancemethods_mask):
             return PointsToSet.empty(owner)
-        return PointsToSet(
+        return _make_pts(
             objs_mask,
             classmethods_mask,
             instancemethods_mask,
@@ -300,10 +351,10 @@ class PointsToSet:
             obj = src_objs[total_mask.bit_length() - 1]
             bit = 1 << arena.intern(obj)
             if objs_mask:
-                return PointsToSet(bit, 0, 0, arena)
+                return _make_pts(bit, 0, 0, arena)
             if cm_mask:
-                return PointsToSet(0, bit, 0, arena)
-            return PointsToSet(0, 0, bit, arena)
+                return _make_pts(0, bit, 0, arena)
+            return _make_pts(0, 0, bit, arena)
         new_objs = 0
         mask = objs_mask
         while mask:
@@ -322,7 +373,7 @@ class PointsToSet:
             least = mask & -mask
             new_im |= 1 << arena.intern(src_objs[least.bit_length() - 1])
             mask ^= least
-        return PointsToSet(new_objs, new_cm, new_im, arena)
+        return _make_pts(new_objs, new_cm, new_im, arena)
 
     def _common_arena(self, other: "PointsToSet") -> Optional[AnalysisArena]:
         if self.arena is not None:
@@ -402,7 +453,7 @@ class PointsToSet:
         for object_id in _iter_bits(self.instancemethods_mask):
             method = self.arena.object_at(object_id)
             new_instancemethods |= 1 << self.arena.intern(method.inherit_into(new_cls))
-        return PointsToSet(
+        return _make_pts(
             new_objs,
             new_classmethods,
             new_instancemethods,
@@ -422,7 +473,7 @@ class PointsToSet:
             else:
                 rebound = method.deliver_into(holder)
             new_instancemethods |= 1 << self.arena.intern(rebound)
-        return PointsToSet(
+        return _make_pts(
             new_objs,
             self.classmethods_mask,
             new_instancemethods,
@@ -481,7 +532,7 @@ class PointsToSet:
             and im == right.instancemethods_mask
         ):
             return right
-        return PointsToSet(om, cm, im, arena)
+        return _make_pts(om, cm, im, arena)
 
     def intersection(self, other: "PointsToSet") -> "PointsToSet":
         arena = self.arena
@@ -498,7 +549,7 @@ class PointsToSet:
             arena = other_arena
             left = self.rebase(arena)
             right = other
-        return PointsToSet(
+        return _make_pts(
             left.objs_mask & right.objs_mask,
             left.classmethods_mask & right.classmethods_mask,
             left.instancemethods_mask & right.instancemethods_mask,
@@ -516,6 +567,9 @@ class PointsToSet:
         )
 
     def __iter__(self) -> Iterator["AbstractObject"]:
+        cached = self._iter_tuple
+        if cached is not None:
+            return iter(cached)
         objs_mask = self.objs_mask
         cm_mask = self.classmethods_mask
         im_mask = self.instancemethods_mask
@@ -528,7 +582,26 @@ class PointsToSet:
             return iter((id_to_obj[cm_mask.bit_length() - 1],))
         if not (objs_mask or cm_mask) and (im_mask & (im_mask - 1)) == 0:
             return iter((id_to_obj[im_mask.bit_length() - 1],))
-        return _iter_masks(id_to_obj, cm_mask, im_mask, objs_mask)
+        items: List["AbstractObject"] = []
+        append = items.append
+        mask = cm_mask
+        while mask:
+            least = mask & -mask
+            append(id_to_obj[least.bit_length() - 1])
+            mask ^= least
+        mask = im_mask
+        while mask:
+            least = mask & -mask
+            append(id_to_obj[least.bit_length() - 1])
+            mask ^= least
+        mask = objs_mask
+        while mask:
+            least = mask & -mask
+            append(id_to_obj[least.bit_length() - 1])
+            mask ^= least
+        cached = tuple(items)
+        _PTS_SET_ITER(self, cached)
+        return iter(cached)
 
     def __contains__(self, obj: "AbstractObject") -> bool:
         if self.arena is None:
@@ -571,7 +644,7 @@ class PointsToSet:
             and im == left.instancemethods_mask
         ):
             return left
-        return PointsToSet(om, cm, im, arena)
+        return _make_pts(om, cm, im, arena)
 
     def __eq__(self, other: object) -> bool:
         if self is other:
@@ -601,27 +674,41 @@ class PointsToSet:
 
     @property
     def objects(self) -> FrozenSet["AbstractObject"]:
-        if self.arena is None:
-            return frozenset()
-        return frozenset(
-            self.arena.object_at(object_id) for object_id in _iter_bits(self.objs_mask)
-        )
+        if self.arena is None or not self.objs_mask:
+            return _EMPTY_FROZENSET
+        return _frozenset_for_mask(self.arena._id_to_obj, self.objs_mask)
 
     @property
     def classmethods(self) -> FrozenSet["MethodObject"]:
-        if self.arena is None:
-            return frozenset()
-        return frozenset(
-            self.arena.object_at(object_id) for object_id in _iter_bits(self.classmethods_mask)
-        )
+        if self.arena is None or not self.classmethods_mask:
+            return _EMPTY_FROZENSET
+        return _frozenset_for_mask(self.arena._id_to_obj, self.classmethods_mask)
 
     @property
     def instancemethods(self) -> FrozenSet["MethodObject"]:
-        if self.arena is None:
-            return frozenset()
-        return frozenset(
-            self.arena.object_at(object_id) for object_id in _iter_bits(self.instancemethods_mask)
-        )
+        if self.arena is None or not self.instancemethods_mask:
+            return _EMPTY_FROZENSET
+        return _frozenset_for_mask(self.arena._id_to_obj, self.instancemethods_mask)
+
+
+_PTS_NEW = object.__new__
+_PTS_SET_OBJS = PointsToSet.objs_mask.__set__
+_PTS_SET_CM = PointsToSet.classmethods_mask.__set__
+_PTS_SET_IM = PointsToSet.instancemethods_mask.__set__
+_PTS_SET_ARENA = PointsToSet.arena.__set__
+_PTS_SET_ITER = PointsToSet._iter_tuple.__set__
+
+
+def _make_pts(
+    objs_mask: int, cm_mask: int, im_mask: int, arena: Optional[AnalysisArena]
+) -> PointsToSet:
+    pts = _PTS_NEW(PointsToSet)
+    _PTS_SET_OBJS(pts, objs_mask)
+    _PTS_SET_CM(pts, cm_mask)
+    _PTS_SET_IM(pts, im_mask)
+    _PTS_SET_ARENA(pts, arena)
+    _PTS_SET_ITER(pts, None)
+    return pts
 
 
 _EMPTY_PTS = PointsToSet(0, 0, 0)

@@ -347,18 +347,38 @@ class SolverQuery(ISolverQuery):
             from ..variable import FieldAccess
 
             for k, pts in state._env.items():
-                if type(k) is Ctx and type(k.content) is FieldAccess and not pts.is_empty():
+                if (
+                    type(k) is Ctx
+                    and type(k.content) is FieldAccess
+                    and (pts.objs_mask or pts.classmethods_mask or pts.instancemethods_mask)
+                ):
                     field_cells_by_owner[k.content.obj].append(pts)
 
+        field_reads_same_arena: List[Tuple[int, Tuple[Any, ...]]] = []
+        field_reads_other_arena: List[Tuple[PointsToSet, Tuple[Any, ...]]] = []
+        if field_read_bases:
+            for base_var, target_nodes in field_read_bases.items():
+                if not target_nodes:
+                    continue
+                pts = get_pts(base_var)
+                all_mask = pts.objs_mask | pts.classmethods_mask | pts.instancemethods_mask
+                if not all_mask:
+                    continue
+                targets = tuple(target_nodes)
+                if pts.arena is arena:
+                    field_reads_same_arena.append((all_mask, targets))
+                else:
+                    field_reads_other_arena.append((pts, targets))
+
+        owner_child_masks: Dict[Any, Tuple[int, Optional[List[PointsToSet]]]] = {}
         obj_mask: Dict[Any, int] = {}
         obj_queue = deque()
         obj_in_queue = set()
         callee_gap_mask: Dict[Any, int] = {}
         recv_queue = deque()
         recv_in_queue = set()
-        gap_obj_bits = 0
-        gap_cm_bits = 0
-        gap_im_bits = 0
+        obj_to_id = arena._obj_to_id
+        id_to_obj = arena._id_to_obj
         incomplete_vars = self._incomplete_variables
         invokes_by_callee: Dict[Any, List[Tuple[Any, Any, Any, Tuple[Any, ...]]]] = defaultdict(
             list
@@ -453,44 +473,85 @@ class SolverQuery(ISolverQuery):
             if not obj_queue:
                 break
 
-            new_gap_objs = []
+            step_all_bits = 0
+            step_gap_objs = set() if field_reads_other_arena else None
             while obj_queue:
                 owner = obj_queue.popleft()
                 obj_in_queue.discard(owner)
-                new_gap_objs.append(owner)
+                obj_id = obj_to_id.get(owner)
+                if obj_id is not None:
+                    step_all_bits |= 1 << obj_id
+                if step_gap_objs is not None:
+                    step_gap_objs.add(owner)
                 owner_gap = obj_mask[owner]
-                for child_pts in field_cells_by_owner.get(owner, ()):
-                    for child in child_pts:
-                        old = obj_mask.get(child, 0)
-                        new = old | owner_gap
-                        if new != old:
-                            obj_mask[child] = new
-                            if child not in obj_in_queue:
-                                obj_in_queue.add(child)
-                                obj_queue.append(child)
+                merged = owner_child_masks.get(owner)
+                if merged is None:
+                    cells = field_cells_by_owner.pop(owner, None)
+                    if not cells:
+                        merged = (0, None)
+                    else:
+                        c_all = 0
+                        other_cells = None
+                        for child_pts in cells:
+                            if child_pts.arena is arena:
+                                c_all |= (
+                                    child_pts.objs_mask
+                                    | child_pts.classmethods_mask
+                                    | child_pts.instancemethods_mask
+                                )
+                            elif other_cells is None:
+                                other_cells = [child_pts]
+                            else:
+                                other_cells.append(child_pts)
+                        merged = (c_all, other_cells)
+                    owner_child_masks[owner] = merged
+                c_all, other_cells = merged
+                mask = c_all
+                while mask:
+                    least = mask & -mask
+                    child = id_to_obj[least.bit_length() - 1]
+                    mask ^= least
+                    old = obj_mask.get(child, 0)
+                    new = old | owner_gap
+                    if new != old:
+                        obj_mask[child] = new
+                        if child not in obj_in_queue:
+                            obj_in_queue.add(child)
+                            obj_queue.append(child)
+                if other_cells is not None:
+                    for child_pts in other_cells:
+                        for child in child_pts:
+                            old = obj_mask.get(child, 0)
+                            new = old | owner_gap
+                            if new != old:
+                                obj_mask[child] = new
+                                if child not in obj_in_queue:
+                                    obj_in_queue.add(child)
+                                    obj_queue.append(child)
 
-            if new_gap_objs:
-                new_pts = PointsToSet.from_objects(new_gap_objs, arena=arena)
-                gap_obj_bits |= new_pts.objs_mask
-                gap_cm_bits |= new_pts.classmethods_mask
-                gap_im_bits |= new_pts.instancemethods_mask
+            if step_all_bits:
+                for all_mask, targets in field_reads_same_arena:
+                    hit = all_mask & step_all_bits
+                    if not hit:
+                        continue
+                    base_gap = 0
+                    while hit:
+                        least = hit & -hit
+                        base_gap |= obj_mask.get(id_to_obj[least.bit_length() - 1], 0)
+                        hit ^= least
+                    if base_gap:
+                        for tgt in targets:
+                            mark_node(tgt, base_gap)
 
-            for base_var, target_nodes in field_read_bases.items():
-                pts = get_pts(base_var)
-                if pts.is_empty():
-                    continue
-                if pts.arena is arena and not (
-                    (pts.objs_mask & gap_obj_bits)
-                    | (pts.classmethods_mask & gap_cm_bits)
-                    | (pts.instancemethods_mask & gap_im_bits)
-                ):
-                    continue
-                base_gap = 0
-                for obj in pts:
-                    base_gap |= obj_mask.get(obj, 0)
-                if base_gap:
-                    for tgt in target_nodes:
-                        mark_node(tgt, base_gap)
+            if step_gap_objs:
+                for pts, targets in field_reads_other_arena:
+                    base_gap = 0
+                    for obj in pts:
+                        if obj in step_gap_objs:
+                            base_gap |= obj_mask.get(obj, 0)
+                    if base_gap:
+                        for tgt in targets:
+                            mark_node(tgt, base_gap)
 
             if not var_queue:
                 break

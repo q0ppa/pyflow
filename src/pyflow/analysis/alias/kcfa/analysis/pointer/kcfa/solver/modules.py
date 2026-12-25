@@ -9,10 +9,20 @@ from pyflow.analysis.alias.kcfa.ir import IRModule
 from ..context import AbstractContext, Scope
 from ..object import AllocKind, AllocSite, ModuleObject
 from ..pointer_flow_graph import NormalNode
+from ..points_to_set import _make_pts
 from ..unknown_tracker import UnknownKind
 from ..variable import Variable, VariableKind
 
 logger = logging.getLogger(__name__)
+
+
+def _dicts_disjoint(a, b) -> bool:
+    if not a or not b:
+        return True
+    # CPython dict_keys.isdisjoint(other) iterates ``other`` and probes ``self``.
+    if len(a) >= len(b):
+        return a.keys().isdisjoint(b)
+    return b.keys().isdisjoint(a)
 
 
 class _SolverModulesMixin:
@@ -310,10 +320,15 @@ class _SolverModulesMixin:
                 existing_bucket = heap_regs.get(reg_bucket_key)
                 if existing_bucket is None:
                     heap_regs[reg_bucket_key] = dict(reg_entries)
-                else:
+                elif len(reg_entries) <= len(existing_bucket):
+                    existing_keys = existing_bucket.keys()
                     for reg_name_key, cvar in reg_entries.items():
-                        if reg_name_key not in existing_bucket:
+                        if reg_name_key not in existing_keys:
                             existing_bucket[reg_name_key] = cvar
+                else:
+                    merged = dict(reg_entries)
+                    merged.update(existing_bucket)
+                    heap_regs[reg_bucket_key] = merged
 
         arena_matches = payload.arena is arena
         item_groups = (
@@ -358,11 +373,11 @@ class _SolverModulesMixin:
             can_bulk = (
                 arena_matches
                 and not (is_heap_fields and has_proto_listeners)
-                and env.keys().isdisjoint(items)
-                and normal_nodes.keys().isdisjoint(items)
-                and (not deps_by_source or deps_by_source.keys().isdisjoint(items))
-                and (not deps_once_by_source or deps_once_by_source.keys().isdisjoint(items))
-                and (not constraints_by_var or constraints_by_var.keys().isdisjoint(items))
+                and _dicts_disjoint(items, env)
+                and _dicts_disjoint(items, normal_nodes)
+                and _dicts_disjoint(items, deps_by_source)
+                and _dicts_disjoint(items, deps_once_by_source)
+                and _dicts_disjoint(items, constraints_by_var)
             )
             if can_bulk:
                 env.update(items)
@@ -371,13 +386,14 @@ class _SolverModulesMixin:
                 continue
 
             env_get = env.get
-            nn_get = normal_nodes.get
+            nn_get = normal_nodes.get if normal_nodes else None
             pfg_succs_get = pfg_succs.get if pfg_succs else None
             cbv_get = constraints_by_var.get if constraints_by_var else None
             deps_get = deps_by_source.get if deps_by_source else None
             once_get = deps_once_by_source.get if deps_once_by_source else None
             check_super = bool(super_mask and not has_super_vars)
             notify_proto = is_heap_fields and has_proto_listeners
+            record_hyd = points_to_rel.record_hydrated_baseline if track_hydrated else None
             for cvar, pts in items.items():
                 if not arena_matches and pts.arena is not arena:
                     pts = pts.rebase(arena)
@@ -386,19 +402,30 @@ class _SolverModulesMixin:
 
                 old_pts = env_get(cvar, empty_pts)
                 if old_pts is pts:
-                    if track_hydrated:
-                        points_to_rel.record_hydrated_baseline(cvar, pts)
+                    if record_hyd is not None:
+                        record_hyd(cvar, pts)
                     continue
                 if old_pts is empty_pts:
                     diff = pts
+                elif old_pts.arena is arena:
+                    d_om = pts.objs_mask & ~old_pts.objs_mask
+                    d_cm = pts.classmethods_mask & ~old_pts.classmethods_mask
+                    d_im = pts.instancemethods_mask & ~old_pts.instancemethods_mask
+                    if not (d_om or d_cm or d_im):
+                        if record_hyd is not None:
+                            record_hyd(cvar, pts)
+                        continue
+                    diff = _make_pts(d_om, d_cm, d_im, arena)
                 else:
                     diff = pts - old_pts
-                if track_hydrated:
-                    points_to_rel.record_hydrated_baseline(cvar, pts)
-                if diff.is_empty():
-                    continue
+                    if diff.is_empty():
+                        if record_hyd is not None:
+                            record_hyd(cvar, pts)
+                        continue
+                if record_hyd is not None:
+                    record_hyd(cvar, pts)
 
-                node = nn_get(cvar)
+                node = nn_get(cvar) if nn_get is not None else None
                 if node is None:
                     has_listeners = bool(
                         (cbv_get is not None and cbv_get(cvar))
@@ -439,9 +466,19 @@ class _SolverModulesMixin:
                     old_pts = env_get(node, empty_pts)
                     if old_pts is pts:
                         continue
-                    diff = pts if old_pts is empty_pts else (pts - old_pts)
-                    if diff.is_empty():
-                        continue
+                    if old_pts is empty_pts:
+                        diff = pts
+                    elif old_pts.arena is arena:
+                        d_om = pts.objs_mask & ~old_pts.objs_mask
+                        d_cm = pts.classmethods_mask & ~old_pts.classmethods_mask
+                        d_im = pts.instancemethods_mask & ~old_pts.instancemethods_mask
+                        if not (d_om or d_cm or d_im):
+                            continue
+                        diff = _make_pts(d_om, d_cm, d_im, arena)
+                    else:
+                        diff = pts - old_pts
+                        if diff.is_empty():
+                            continue
                     raw_node = node.var if type(node) is NormalNode else node
                     has_listeners = bool(
                         (pfg_succs_get is not None and pfg_succs_get(node))

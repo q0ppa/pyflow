@@ -238,29 +238,53 @@ class TypeUniverse:
         """Compute the C3 tail for a concrete sequence of type references."""
         from .class_hierarchy import MROError
 
-        sequences = (
-            [list(mro) for mro in parent_mros]
-            if parent_mros is not None
-            else [list(self.mro(base)) for base in bases]
-        )
-        sequences.append(list(bases))
+        sequences = [
+            seq
+            for seq in (
+                parent_mros if parent_mros is not None else (self.mro(base) for base in bases)
+            )
+            if seq
+        ]
+        if bases:
+            sequences.append(bases)
+        if not sequences:
+            return ()
+        n_seqs = len(sequences)
+        positions = [0] * n_seqs
+        lengths = [len(seq) for seq in sequences]
+        tail_counts: Dict[TypeRef, int] = {}
+        for seq_idx, seq in enumerate(sequences):
+            seq_len = lengths[seq_idx]
+            for i in range(1, seq_len):
+                item = seq[i]
+                tail_counts[item] = tail_counts.get(item, 0) + 1
         result = []
-        while True:
-            sequences = [sequence for sequence in sequences if sequence]
-            if not sequences:
-                return tuple(result)
+        active = list(range(n_seqs))
+        while active:
             candidate = None
-            for sequence in sequences:
-                head = sequence[0]
-                if all(head not in other[1:] for other in sequences):
+            for idx in active:
+                head = sequences[idx][positions[idx]]
+                if tail_counts.get(head, 0) == 0:
                     candidate = head
                     break
             if candidate is None:
                 raise MROError("inconsistent abstract C3 linearization")
             result.append(candidate)
-            for sequence in sequences:
-                if sequence and sequence[0] == candidate:
-                    sequence.pop(0)
+            next_active = []
+            for idx in active:
+                pos = positions[idx]
+                seq = sequences[idx]
+                if seq[pos] == candidate:
+                    pos += 1
+                    if pos < lengths[idx]:
+                        positions[idx] = pos
+                        new_head = seq[pos]
+                        tail_counts[new_head] -= 1
+                        next_active.append(idx)
+                else:
+                    next_active.append(idx)
+            active = next_active
+        return tuple(result)
 
     def metaclass(
         self, type_ref: TypeRef, seen: Optional[Set[ClassObject]] = None
