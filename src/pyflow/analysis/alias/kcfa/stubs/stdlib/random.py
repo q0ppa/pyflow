@@ -6,7 +6,7 @@ class Random:
         self._seed = a
 
     def getstate(self):
-        return (3, tuple([self._seed or 0] * 625), None)
+        return (3, tuple(iter([self._seed or 0])), None)
 
     def setstate(self, state):
         self._seed = state[1][0] if state[1] else 0

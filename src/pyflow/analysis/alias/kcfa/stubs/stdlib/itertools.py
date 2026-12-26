@@ -113,7 +113,7 @@ def takewhile(predicate, iterable):
 
 def tee(iterable, n=2):
     items = list(iterable)
-    return tuple([items] * n)
+    return tuple(iter([items]))
 
 
 def zip_longest(*iterables, fillvalue=None):
@@ -150,7 +150,7 @@ def permutations(iterable, r=None):
         return []
     result = []
     for item in pool:
-        result.append(tuple([item] * r))
+        result.append(tuple(iter([item])))
     return result
 
 
@@ -161,7 +161,7 @@ def combinations(iterable, r):
         return []
     result = []
     for item in pool:
-        result.append(tuple([item] * r))
+        result.append(tuple(iter([item])))
     return result
 
 
@@ -170,7 +170,7 @@ def combinations_with_replacement(iterable, r):
     n = len(pool)
     result = []
     for item in pool:
-        result.append(tuple([item] * r))
+        result.append(tuple(iter([item])))
     return result
 
 

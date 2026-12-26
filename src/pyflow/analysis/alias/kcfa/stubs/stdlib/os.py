@@ -118,10 +118,6 @@ devnull = "/dev/null"
 
 
 class _ScandirIterator:
-    def __init__(self, path):
-        self.path = path
-        self._entries = [DirEntry("file", path)]
-
     def __iter__(self):
         return iter(self._entries)
 
@@ -133,10 +129,6 @@ class _ScandirIterator:
 
 
 class DirEntry:
-    def __init__(self, name, path):
-        self.name = name
-        self.path = path
-
     def is_dir(self, *, follow_symlinks=True):
         return True
 
@@ -160,7 +152,13 @@ class DirEntry:
 
 
 def scandir(path="."):
-    return _ScandirIterator(path)
+    entry = DirEntry()
+    entry.name = "file"
+    entry.path = path
+    it = _ScandirIterator()
+    it.path = path
+    it._entries = [entry]
+    return it
 
 
 def fdopen(fd, mode="r", *args, **kwargs):
@@ -236,10 +234,6 @@ def system(command):
 
 
 class _Popen:
-    def __init__(self, command, mode="r", buffering=-1):
-        self.command = command
-        self.mode = mode
-
     def read(self, size=-1):
         return ""
 
@@ -263,7 +257,10 @@ class _Popen:
 
 
 def popen(command, mode="r", buffering=-1):
-    return _Popen(command, mode, buffering)
+    proc = _Popen()
+    proc.command = command
+    proc.mode = mode
+    return proc
 
 
 def execv(path, args):

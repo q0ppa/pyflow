@@ -28,11 +28,29 @@ def _wrap_lru_cache(func):
 
 
 def lru_cache(maxsize=128, typed=False):
-    return _wrap_lru_cache
+    if callable(maxsize):
+        return maxsize
+
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            return func(*args, **kwargs)
+
+        wrapper.__wrapped__ = func
+        wrapper.cache_info = lambda: _CacheInfo()
+        wrapper.cache_clear = lambda: None
+        return wrapper
+
+    return decorator
 
 
 def cache(user_function):
-    return _wrap_lru_cache(user_function)
+    def wrapper(*args, **kwargs):
+        return user_function(*args, **kwargs)
+
+    wrapper.__wrapped__ = user_function
+    wrapper.cache_info = lambda: _CacheInfo()
+    wrapper.cache_clear = lambda: None
+    return wrapper
 
 
 def wraps(wrapped, assigned=None, updated=None):
@@ -61,16 +79,18 @@ def update_wrapper(wrapper, wrapped, assigned=None, updated=None):
     return wrapper
 
 
+class _CachedProperty:
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return self.func(obj)
+
+
 def cached_property(func):
-    class _CachedProperty:
-        def __init__(self, f):
-            self.func = f
-            self.__wrapped__ = f
-
-        def __get__(self, obj, objtype=None):
-            return self.func(obj)
-
-    return _CachedProperty(func)
+    prop = _CachedProperty()
+    prop.func = func
+    prop.__wrapped__ = func
+    return prop
 
 
 def singledispatch(func):

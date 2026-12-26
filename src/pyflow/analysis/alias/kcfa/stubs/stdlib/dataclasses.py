@@ -40,7 +40,21 @@ def field(
     metadata=None,
     kw_only=MISSING,
 ):
-    return Field(default, default_factory, repr, hash, init, compare, metadata, kw_only)
+    # Bind Field locally before object.__new__ so each callsite allocates an
+    # isolated Field instance without collapsing through Field.__init__.
+    cls = Field
+    f = object.__new__(cls)
+    f.name = None
+    f.type = None
+    f.default = default
+    f.default_factory = default_factory
+    f.repr = repr
+    f.hash = hash
+    f.init = init
+    f.compare = compare
+    f.metadata = metadata or {}
+    f.kw_only = kw_only
+    return f
 
 
 def _dc_replace(self, **changes):
@@ -70,9 +84,18 @@ def _process_dataclass(
             f.type = type_
             cls.__dataclass_fields__[name] = f
         else:
-            new_field = Field(default=f if f is not MISSING else MISSING)
+            cls_field = Field
+            new_field = object.__new__(cls_field)
             new_field.name = name
             new_field.type = type_
+            new_field.default = f if f is not MISSING else MISSING
+            new_field.default_factory = MISSING
+            new_field.repr = True
+            new_field.hash = None
+            new_field.init = True
+            new_field.compare = True
+            new_field.metadata = {}
+            new_field.kw_only = MISSING
             cls.__dataclass_fields__[name] = new_field
 
     if init:
@@ -129,9 +152,18 @@ def _wrap_dataclass(target_cls):
             f.type = type_
             target_cls.__dataclass_fields__[name] = f
         else:
-            new_field = Field(default=f if f is not MISSING else MISSING)
+            cls_field = Field
+            new_field = object.__new__(cls_field)
             new_field.name = name
             new_field.type = type_
+            new_field.default = f if f is not MISSING else MISSING
+            new_field.default_factory = MISSING
+            new_field.repr = True
+            new_field.hash = None
+            new_field.init = True
+            new_field.compare = True
+            new_field.metadata = {}
+            new_field.kw_only = MISSING
             target_cls.__dataclass_fields__[name] = new_field
 
     def __init__(self, *args, **kwargs):

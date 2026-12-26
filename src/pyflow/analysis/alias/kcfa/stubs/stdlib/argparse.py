@@ -41,7 +41,21 @@ class _SubParsersAction:
         self.choices = self._choices
 
     def add_parser(self, name, **kwargs):
-        sub = ArgumentParser(**kwargs)
+        cls = ArgumentParser
+        sub = object.__new__(cls)
+        sub._defaults = {}
+        sub._values = {}
+        sub._children = []
+        help_action = Action(["-h", "--help"], "help")
+        sub._actions = [help_action]
+        sub._invocations = [(help_action, sub, None, "--help")]
+        sub._registries = {"type": {}, "action": {}}
+        for parent in kwargs.get("parents", ()):
+            sub._defaults.update(parent._defaults)
+            sub._values.update(parent._values)
+            sub._children.extend(parent._children)
+            sub._actions.extend(parent._actions)
+            sub._invocations.extend(parent._invocations)
         self._choices[name] = sub
         self._parser._children.append(sub)
         if self.dest != SUPPRESS:
@@ -103,7 +117,11 @@ class ArgumentParser:
         default = options.get("default")
         type_spec = options.get("type", _unset_type)
         if not dest and name_or_flags:
-            raw = name_or_flags[-1]
+            raw = name_or_flags[0]
+            for flag in name_or_flags:
+                if isinstance(flag, str) and flag.startswith("--"):
+                    raw = flag
+                    break
             if isinstance(raw, str):
                 dest = raw.lstrip("-").replace("-", "_")
         converter = self._registries["type"].get(type_spec, type_spec)

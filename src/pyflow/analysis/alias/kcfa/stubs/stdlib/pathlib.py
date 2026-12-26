@@ -24,11 +24,24 @@ class PurePath:
 
     @property
     def parents(self):
-        return [PurePath("/".join(self._parts[:-i])) for i in range(1, len(self._parts))]
+        cls = PurePath
+        items = []
+        for i in range(1, len(self._parts)):
+            path_str = "/".join(self._parts[:-i])
+            result = object.__new__(cls)
+            result._path = path_str
+            result._parts = path_str.split("/") if path_str else []
+            items.append(result)
+        return items
 
     @property
     def parent(self):
-        return PurePath("/".join(self._parts[:-1])) if len(self._parts) > 1 else PurePath()
+        path_str = "/".join(self._parts[:-1]) if len(self._parts) > 1 else ""
+        cls = PurePath
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     @property
     def name(self):
@@ -61,13 +74,31 @@ class PurePath:
         return self._path
 
     def __truediv__(self, other):
-        return PurePath(self._path, str(other))
+        path_str = "/".join((self._path, str(other)))
+        cls = PurePath
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def __rtruediv__(self, other):
-        return PurePath(str(other), self._path)
+        path_str = "/".join((str(other), self._path))
+        cls = PurePath
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def joinpath(self, *other):
-        return PurePath(self._path, *other)
+        parts = [self._path]
+        for p in other:
+            parts.append(str(p))
+        path_str = "/".join(parts)
+        cls = PurePath
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def match(self, pattern):
         return pattern in self._path
@@ -75,14 +106,29 @@ class PurePath:
     def relative_to(self, other, *extra, walk_up=False):
         other_str = str(other)
         if self._path.startswith(other_str):
-            return PurePath(self._path[len(other_str) :].lstrip("/"))
+            path_str = self._path[len(other_str) :].lstrip("/")
+            cls = PurePath
+            result = object.__new__(cls)
+            result._path = path_str
+            result._parts = path_str.split("/") if path_str else []
+            return result
         raise ValueError(f"{self._path} is not relative to {other_str}")
 
     def with_name(self, name):
-        return PurePath("/".join(self._parts[:-1] + [name]))
+        path_str = "/".join(self._parts[:-1] + [name])
+        cls = PurePath
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def with_suffix(self, suffix):
-        return PurePath("/".join(self._parts[:-1] + [self.stem + suffix]))
+        path_str = "/".join(self._parts[:-1] + [self.stem + suffix])
+        cls = PurePath
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
 
 class PurePosixPath(PurePath):
@@ -99,28 +145,66 @@ class Path(PurePath):
     # ``Path(__file__).parent / "data.json"`` chain loses ``open``/``read_text``
     # and every capability behind it.
     def __truediv__(self, other):
-        return Path(self._path, str(other))
+        path_str = "/".join((self._path, str(other)))
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def __rtruediv__(self, other):
-        return Path(str(other), self._path)
+        path_str = "/".join((str(other), self._path))
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def joinpath(self, *other):
-        return Path(self._path, *other)
+        parts = [self._path]
+        for p in other:
+            parts.append(str(p))
+        path_str = "/".join(parts)
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     @property
     def parent(self):
-        return Path("/".join(self._parts[:-1])) if len(self._parts) > 1 else Path()
+        path_str = "/".join(self._parts[:-1]) if len(self._parts) > 1 else ""
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def with_name(self, name):
-        return Path("/".join(self._parts[:-1] + [name]))
+        path_str = "/".join(self._parts[:-1] + [name])
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def with_suffix(self, suffix):
-        return Path("/".join(self._parts[:-1] + [self.stem + suffix]))
+        path_str = "/".join(self._parts[:-1] + [self.stem + suffix])
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def relative_to(self, other, *extra, walk_up=False):
         other_str = str(other)
         if self._path.startswith(other_str):
-            return Path(self._path[len(other_str) :].lstrip("/"))
+            path_str = self._path[len(other_str) :].lstrip("/")
+            cls = Path
+            result = object.__new__(cls)
+            result._path = path_str
+            result._parts = path_str.split("/") if path_str else []
+            return result
         raise ValueError(f"{self._path} is not relative to {other_str}")
 
     def exists(self, *, follow_symlinks=True):
@@ -220,7 +304,12 @@ class Path(PurePath):
         return str(self) == str(other_path)
 
     def readlink(self):
-        return Path(str(self))
+        path_str = str(self)
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def read_text(self, encoding=None, errors=None, newline=None):
         return ""
@@ -250,10 +339,20 @@ class Path(PurePath):
         pass
 
     def rename(self, target):
-        return Path(target)
+        path_str = str(target)
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def replace(self, target):
-        return Path(target)
+        path_str = str(target)
+        cls = Path
+        result = object.__new__(cls)
+        result._path = path_str
+        result._parts = path_str.split("/") if path_str else []
+        return result
 
     def resolve(self, strict=False):
         return self
@@ -266,11 +365,19 @@ class Path(PurePath):
 
     @classmethod
     def home(cls):
-        return Path("/home/user")
+        path_cls = Path
+        result = object.__new__(path_cls)
+        result._path = "/home/user"
+        result._parts = ["", "home", "user"]
+        return result
 
     @classmethod
     def cwd(cls):
-        return Path("/")
+        path_cls = Path
+        result = object.__new__(path_cls)
+        result._path = "/"
+        result._parts = ["", ""]
+        return result
 
 
 class PosixPath(Path):

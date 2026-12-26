@@ -32,13 +32,6 @@ class Request:
 
 
 class _Response:
-    def __init__(self, url="", data=b"", headers=None, status=200):
-        self.url = url
-        self._data = data if data is not None else b""
-        self.headers = dict(headers) if headers is not None else {}
-        self.status = status
-        self.code = status
-
     def read(self, amt=None):
         return self._data
 
@@ -105,8 +98,25 @@ class OpenerDirector:
         handler.add_parent(self)
 
     def open(self, fullurl, data=None, timeout=None):
-        request = fullurl if isinstance(fullurl, Request) else Request(fullurl, data)
-        response = _default_response(request, data)
+        if isinstance(fullurl, Request):
+            request = fullurl
+        else:
+            req_cls = Request
+            request = object.__new__(req_cls)
+            request.full_url = fullurl
+            request.data = data
+            request.headers = {}
+            request.origin_req_host = None
+            request.unverifiable = False
+            request.method = "POST" if data is not None else "GET"
+        payload = data if data is not None else getattr(request, "data", b"")
+        req_headers = getattr(request, "headers", None)
+        response = _Response()
+        response.url = getattr(request, "full_url", request)
+        response._data = payload if payload is not None else b""
+        response.headers = dict(req_headers) if req_headers is not None else {}
+        response.status = 200
+        response.code = 200
         # The URL scheme and first handler returning a response may be
         # unknown. Preserve each supported hook's possible return value.
         for handler in self.handlers:
@@ -137,14 +147,46 @@ def install_opener(opener):
 def urlopen(
     url, data=None, timeout=None, *, cafile=None, capath=None, cadefault=False, context=None
 ):
-    return _default_opener.open(url, data, timeout)
+    if isinstance(url, Request):
+        request = url
+    else:
+        req_cls = Request
+        request = object.__new__(req_cls)
+        request.full_url = url
+        request.data = data
+        request.headers = {}
+        request.origin_req_host = None
+        request.unverifiable = False
+        request.method = "POST" if data is not None else "GET"
+    payload = data if data is not None else getattr(request, "data", b"")
+    req_headers = getattr(request, "headers", None)
+    response = _Response()
+    response.url = getattr(request, "full_url", request)
+    response._data = payload if payload is not None else b""
+    response.headers = dict(req_headers) if req_headers is not None else {}
+    response.status = 200
+    response.code = 200
+    # The URL scheme and first handler returning a response may be
+    # unknown. Preserve each supported hook's possible return value.
+    for handler in _default_opener.handlers:
+        for name in ("default_open", "http_open", "https_open", "unknown_open"):
+            candidate = getattr(handler, name, _no_response)(request)
+            if candidate is not None:
+                response = candidate
+    return response
 
 
 def _default_response(url, data):
     target_url = getattr(url, "full_url", url)
     payload = data if data is not None else getattr(url, "data", b"")
     headers = getattr(url, "headers", None)
-    return _Response(url=target_url, data=payload, headers=headers)
+    response = _Response()
+    response.url = target_url
+    response._data = payload if payload is not None else b""
+    response.headers = dict(headers) if headers is not None else {}
+    response.status = 200
+    response.code = 200
+    return response
 
 
 def urlretrieve(url, filename=None, reporthook=None, data=None):
