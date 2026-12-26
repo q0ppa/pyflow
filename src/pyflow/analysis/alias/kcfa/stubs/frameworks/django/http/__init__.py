@@ -9,13 +9,6 @@ from django.http import response as response
 
 
 class HttpRequest:
-    GET = {}
-    POST = {}
-    headers = {}
-    COOKIES = {}
-    FILES = {}
-    META = {}
-
     def __init__(self, *args, **kwargs):
         self.GET = {}
         self.POST = {}
@@ -31,9 +24,6 @@ class HttpRequest:
 
     def get_full_path(self, force_append_slash=False):
         return ""
-
-    def body(self, *args, **kwargs):
-        return object()
 
 
 class HttpResponse:

@@ -37,17 +37,24 @@
               "params": "self, instance, owner=None",
               "behavior": "custom",
               "body": [
-                "return self.default"
+                "val = self.default",
+                "if not isinstance(val, _MissingSentinel):",
+                "    return val"
               ]
             }
           }
         },
         "BaseModel": {
-          "attributes": {
-            "model_fields": "{}"
-          },
           "class_getitem": true,
           "methods": {
+            "__init_subclass__": {
+              "params": "cls, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "super().__init_subclass__(**kwargs)",
+                "cls.model_fields = {}"
+              ]
+            },
             "__init__": {
               "params": "self, *args, **data",
               "behavior": "custom",
@@ -67,7 +74,7 @@
               "params": "self, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return self.model_dump(*args, **kwargs)"
+                "return dict(self.__dict__)"
               ]
             },
             "model_dump_json": {"params": "self, *args, **kwargs", "behavior": "return_str"},
@@ -86,7 +93,13 @@
             "copy": {
               "params": "self, *, include=None, exclude=None, update=None, deep=False",
               "behavior": "custom",
-              "body": ["return self.model_copy(update=update, deep=deep)"]
+              "body": [
+                "clone = type(self).__new__(type(self))",
+                "clone.__dict__.update(self.__dict__)",
+                "if update is not None:",
+                "    clone.__dict__.update(update)",
+                "return clone"
+              ]
             }
           },
           "classmethods": {
@@ -94,39 +107,50 @@
               "params": "cls, obj, *args, **kwargs",
               "behavior": "custom",
               "body": [
+                "instance = cls.__new__(cls)",
                 "if isinstance(obj, dict):",
-                "    return cls(**obj)",
-                "return cls()"
+                "    instance.__dict__.update(obj)",
+                "_initialize_fields(instance, instance.__dict__)",
+                "return instance"
               ]
             },
             "model_validate_json": {
               "params": "cls, json_data, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return cls()"
+                "instance = cls.__new__(cls)",
+                "_initialize_fields(instance, instance.__dict__)",
+                "return instance"
               ]
             },
             "model_construct": {
               "params": "cls, _fields_set=None, **values",
               "behavior": "custom",
               "body": [
-                "return cls(**values)"
+                "instance = cls.__new__(cls)",
+                "instance.__dict__.update(values)",
+                "_initialize_fields(instance, instance.__dict__)",
+                "return instance"
               ]
             },
             "parse_obj": {
               "params": "cls, obj",
               "behavior": "custom",
               "body": [
+                "instance = cls.__new__(cls)",
                 "if isinstance(obj, dict):",
-                "    return cls(**obj)",
-                "return cls()"
+                "    instance.__dict__.update(obj)",
+                "_initialize_fields(instance, instance.__dict__)",
+                "return instance"
               ]
             },
             "parse_raw": {
               "params": "cls, b, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return cls()"
+                "instance = cls.__new__(cls)",
+                "_initialize_fields(instance, instance.__dict__)",
+                "return instance"
               ]
             }
           }

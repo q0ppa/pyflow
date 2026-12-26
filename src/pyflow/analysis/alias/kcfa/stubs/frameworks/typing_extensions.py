@@ -101,8 +101,8 @@ def _wrap_dataclass_transform(cls):
 
 
 def dataclass_transform(*args, **kwargs):
-    def _decorator(cls):
-        return cls
+    def _decorator(func):
+        return func
 
     return _decorator
 

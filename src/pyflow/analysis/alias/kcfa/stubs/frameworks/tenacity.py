@@ -40,14 +40,13 @@ class AsyncRetrying:
         return await fn(*args, **kwargs)
 
 
-# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_retry(fn):
     return fn
 
 
 def retry(*dargs, **dkw):
-    def _decorator(fn):
-        return fn
+    def _decorator(func):
+        return func
 
     return _decorator
 

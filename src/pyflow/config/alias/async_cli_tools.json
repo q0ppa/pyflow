@@ -25,7 +25,10 @@
               "params": "self, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return self._wrap_tool"
+                "def _decorator(fn):",
+                "    self._tools.append(fn)",
+                "    return fn",
+                "return _decorator"
               ]
             },
             "_wrap_tool": {
@@ -133,7 +136,11 @@
               "params": "self, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return self._wrap_typer_command"
+                "def _decorator(fn):",
+                "    cmd = _TyperCommand(callback=fn)",
+                "    self.registered_commands.append(cmd)",
+                "    return cmd",
+                "return _decorator"
               ]
             },
             "_wrap_typer_command": {
@@ -229,8 +236,7 @@
         "_wrap_retry": {"params": "fn", "behavior": "decorator_passthrough"},
         "retry": {
           "params": "*dargs, **dkw",
-          "behavior": "custom",
-          "body": ["return _wrap_retry"]
+          "behavior": "decorator_wrapper"
         },
         "stop_after_attempt": {"params": "max_attempt_number", "behavior": "return_fresh"},
         "stop_after_delay": {"params": "max_delay", "behavior": "return_fresh"},

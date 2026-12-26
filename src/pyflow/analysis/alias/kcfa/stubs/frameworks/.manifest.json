@@ -1,5 +1,5 @@
 {
-  "config_digest": "47d5396d689f0b9c5ea7f50f224a5b6c35965c8048ce9d75cb57339a638351e2",
+  "config_digest": "10aa97641ec1e11d2d79f757ca4944079ba9de8520e2995a73e72fbab9505c34",
   "module_count": 401,
   "modules": {
     "IPython": "IPython/__init__.py",

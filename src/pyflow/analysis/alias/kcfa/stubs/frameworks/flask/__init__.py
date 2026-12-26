@@ -178,9 +178,6 @@ def render_template_string(source, **context):
     return ""
 
 
-_DefaultResponse = Response
-
-
 def redirect(location, code=302, Response=None):
     if Response is not None:
         return Response()
@@ -211,6 +208,7 @@ request = Request()
 session = {}
 g = {}
 current_app = Flask(__name__)
+_DefaultResponse = Response
 
 __all__ = [
     "globals",

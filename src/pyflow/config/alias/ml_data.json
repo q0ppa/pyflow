@@ -8,7 +8,18 @@
   "modules": {
     "torch": {
       "classes": {
-        "device": {"init": "self.type = type"},
+        "device": {
+          "methods": {
+            "__init__": {
+              "params": "self, type=None, index=None, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "self.type = type",
+                "self.index = index"
+              ]
+            }
+          }
+        },
         "dtype": {},
         "Size": {"bases": ["tuple"]},
         "Tensor": {
@@ -124,7 +135,7 @@
         "load": {"params": "f, map_location=None, _extra_files=None", "behavior": "return_fresh", "target_class": "ScriptModule"},
         "save": {"params": "m, f, _extra_files=None", "behavior": "return_none"},
         "_wrap_ignore": {"params": "fn", "behavior": "decorator_passthrough"},
-        "ignore": {"params": "drop=False, **kwargs", "behavior": "custom", "body": ["return _wrap_ignore"]},
+        "ignore": {"params": "drop=False, **kwargs", "behavior": "decorator_wrapper"},
         "unused": {"params": "fn", "behavior": "decorator_passthrough"},
         "export": {"params": "fn", "behavior": "decorator_passthrough"}
       }
@@ -253,26 +264,26 @@
             "register_parameter": {"params": "self, name, param", "behavior": "custom", "body": ["self._parameters[name] = param"]}
           }
         },
-        "Linear": {"bases": ["Module"], "init": "super().__init__()"},
-        "Conv1d": {"bases": ["Module"], "init": "super().__init__()"},
-        "Conv2d": {"bases": ["Module"], "init": "super().__init__()"},
-        "LayerNorm": {"bases": ["Module"], "init": "super().__init__()"},
-        "BatchNorm1d": {"bases": ["Module"], "init": "super().__init__()"},
-        "BatchNorm2d": {"bases": ["Module"], "init": "super().__init__()"},
-        "Embedding": {"bases": ["Module"], "init": "super().__init__()"},
-        "Dropout": {"bases": ["Module"], "init": "super().__init__()"},
-        "ReLU": {"bases": ["Module"], "init": "super().__init__()"},
-        "GELU": {"bases": ["Module"], "init": "super().__init__()"},
-        "SiLU": {"bases": ["Module"], "init": "super().__init__()"},
-        "Softmax": {"bases": ["Module"], "init": "super().__init__()"},
-        "MultiheadAttention": {"bases": ["Module"], "init": "super().__init__()"},
-        "TransformerEncoderLayer": {"bases": ["Module"], "init": "super().__init__()"},
-        "CrossEntropyLoss": {"bases": ["Module"], "init": "super().__init__()"},
-        "MSELoss": {"bases": ["Module"], "init": "super().__init__()"},
-        "BCEWithLogitsLoss": {"bases": ["Module"], "init": "super().__init__()"},
+        "Linear": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "Conv1d": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "Conv2d": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "LayerNorm": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "BatchNorm1d": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "BatchNorm2d": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "Embedding": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "Dropout": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "ReLU": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "GELU": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "SiLU": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "Softmax": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "MultiheadAttention": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "TransformerEncoderLayer": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "CrossEntropyLoss": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "MSELoss": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
+        "BCEWithLogitsLoss": {"bases": ["Module"], "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}"},
         "Sequential": {
           "bases": ["Module"],
-          "init": "super().__init__()\nself._layers = list(args)",
+          "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}\nself._layers = list(args)",
           "iterable": "self._layers",
           "methods": {
             "forward": {
@@ -289,11 +300,11 @@
         },
         "ModuleList": {
           "bases": ["Module", "list"],
-          "init": "super().__init__()\nself._items = list(modules or ())"
+          "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}\nself._items = list(modules or ())"
         },
         "ModuleDict": {
           "bases": ["Module", "dict"],
-          "init": "super().__init__()\nself.update(modules or {})"
+          "init": "self._modules = {}\nself._parameters = {}\nself._buffers = {}\nself.update(modules or {})"
         }
       },
       "reexports": {

@@ -44,7 +44,7 @@
         "Headers": {"bases": ["dict"]},
         "QueryParams": {"bases": ["dict"]},
         "State": {
-          "init": "self.__dict__.update(state or {})"
+          "init": "if state is not None:\n    self.__dict__.update(state)"
         },
         "UploadFile": {
           "init": "self.filename = filename\nself.file = file\nself.content_type = ''",
@@ -64,10 +64,11 @@
       "classes": {
         "HTTPConnection": {
           "bases": ["dict"],
-          "init": "self.scope = scope or {}\nself.headers = Headers()\nself.query_params = QueryParams()\nself.path_params = {}\nself.cookies = {}\nself.state = State()\nself.url = URL('')\nself.app = None\nself.client = None"
+          "init": "self.scope = {} if scope is None else scope\nself.headers = Headers()\nself.query_params = QueryParams()\nself.path_params = {}\nself.cookies = {}\nself.state = State()\nself.url = URL('')\nself.app = None\nself.client = None"
         },
         "Request": {
           "bases": ["HTTPConnection"],
+          "init": "self.scope = {} if scope is None else scope\nself.headers = Headers()\nself.query_params = QueryParams()\nself.path_params = {}\nself.cookies = {}\nself.state = State()\nself.url = URL('')\nself.app = None\nself.client = None",
           "methods": {
             "body": {"params": "self", "is_async": true, "behavior": "return_bytes"},
             "json": {"params": "self", "is_async": true, "behavior": "return_dict"},
@@ -503,14 +504,23 @@
         "request": "Request()",
         "session": "{}",
         "g": "{}",
-        "current_app": "Flask(__name__)"
+        "current_app": "Flask(__name__)",
+        "_DefaultResponse": "Response"
       },
       "functions": {
         "jsonify": {"params": "*args, **kwargs", "behavior": "return_fresh", "target_class": "Response"},
         "make_response": {"params": "*args", "behavior": "return_fresh", "target_class": "Response"},
         "render_template": {"params": "template_name_or_list, **context", "behavior": "return_str"},
         "render_template_string": {"params": "source, **context", "behavior": "return_str"},
-        "redirect": {"params": "location, code=302, Response=None", "behavior": "return_fresh", "target_class": "Response"},
+        "redirect": {
+          "params": "location, code=302, Response=None",
+          "behavior": "custom",
+          "body": [
+            "if Response is not None:",
+            "    return Response()",
+            "return _DefaultResponse()"
+          ]
+        },
         "url_for": {"params": "endpoint, **values", "behavior": "return_str"},
         "abort": {"params": "code, *args, **kwargs", "behavior": "return_none"},
         "send_file": {"params": "path_or_file, **kwargs", "behavior": "return_fresh", "target_class": "Response"},

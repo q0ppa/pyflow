@@ -102,7 +102,6 @@ class Celery:
         self.conf = {}
         self.tasks = {}
 
-    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_task(self, fn):
         cls = Task
         task_obj = object.__new__(cls)
@@ -134,7 +133,6 @@ class Celery:
         return None
 
 
-# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_shared_task(fn):
     cls = Task
     task_obj = object.__new__(cls)

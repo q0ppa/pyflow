@@ -225,8 +225,15 @@
       ],
       "classes": {
         "AsyncResult": {
-          "init": "self.id = id or ''\nself.result = result",
           "methods": {
+            "__init__": {
+              "params": "self, result=None, id=None, *args, **kwargs",
+              "behavior": "custom",
+              "body": [
+                "self.id = '' if id is None else id",
+                "self.result = result"
+              ]
+            },
             "get": {
               "params": "self, timeout=None, propagate=True, interval=0.5, *args, **kwargs",
               "behavior": "custom",
@@ -250,7 +257,7 @@
           }
         },
         "Task": {
-          "init": "self._fn = fn or _default_task_fn\nself.__wrapped__ = fn\nself.name = name or getattr(fn, '__name__', '')",
+          "init": "self._fn = _default_task_fn if fn is None else fn\nself.__wrapped__ = fn\nself.name = name or getattr(fn, '__name__', '')",
           "methods": {
             "__call__": {
               "params": "self, *args, **kwargs",
@@ -263,8 +270,12 @@
               "params": "self, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "res = self(*args, **kwargs)",
-                "return AsyncResult(result=res)"
+                "res = self._fn(*args, **kwargs)",
+                "cls = AsyncResult",
+                "ar = object.__new__(cls)",
+                "ar.id = ''",
+                "ar.result = res",
+                "return ar"
               ]
             },
             "apply_async": {
@@ -273,8 +284,12 @@
               "body": [
                 "_args = args or ()",
                 "_kwargs = kwargs or {}",
-                "res = self(*_args, **_kwargs)",
-                "return AsyncResult(result=res)"
+                "res = self._fn(*_args, **_kwargs)",
+                "cls = AsyncResult",
+                "ar = object.__new__(cls)",
+                "ar.id = ''",
+                "ar.result = res",
+                "return ar"
               ]
             },
             "s": {
@@ -322,7 +337,11 @@
               "params": "self, fn",
               "behavior": "custom",
               "body": [
-                "task_obj = Task(fn=fn)",
+                "cls = Task",
+                "task_obj = object.__new__(cls)",
+                "task_obj._fn = fn",
+                "task_obj.__wrapped__ = fn",
+                "task_obj.name = getattr(fn, '__name__', '')",
                 "self.tasks[task_obj.name] = task_obj",
                 "return task_obj"
               ]
@@ -331,7 +350,15 @@
               "params": "self, *args, **opts",
               "behavior": "custom",
               "body": [
-                "return self._wrap_task"
+                "def _decorator(fn):",
+                "    cls = Task",
+                "    task_obj = object.__new__(cls)",
+                "    task_obj._fn = fn",
+                "    task_obj.__wrapped__ = fn",
+                "    task_obj.name = getattr(fn, '__name__', '')",
+                "    self.tasks[task_obj.name] = task_obj",
+                "    return task_obj",
+                "return _decorator"
               ]
             },
             "send_task": {"params": "self, name, args=None, kwargs=None, **options", "behavior": "return_fresh", "target_class": "AsyncResult"},
@@ -347,12 +374,28 @@
         "_wrap_shared_task": {
           "params": "fn",
           "behavior": "custom",
-          "body": ["return Task(fn=fn)"]
+          "body": [
+            "cls = Task",
+            "task_obj = object.__new__(cls)",
+            "task_obj._fn = fn",
+            "task_obj.__wrapped__ = fn",
+            "task_obj.name = getattr(fn, '__name__', '')",
+            "return task_obj"
+          ]
         },
         "shared_task": {
           "params": "*args, **kwargs",
           "behavior": "custom",
-          "body": ["return _wrap_shared_task"]
+          "body": [
+            "def _decorator(fn):",
+            "    cls = Task",
+            "    task_obj = object.__new__(cls)",
+            "    task_obj._fn = fn",
+            "    task_obj.__wrapped__ = fn",
+            "    task_obj.name = getattr(fn, '__name__', '')",
+            "    return task_obj",
+            "return _decorator"
+          ]
         },
         "chain": {"params": "*tasks", "behavior": "return_fresh", "target_class": "Signature"},
         "group": {"params": "*tasks", "behavior": "return_fresh", "target_class": "Signature"},

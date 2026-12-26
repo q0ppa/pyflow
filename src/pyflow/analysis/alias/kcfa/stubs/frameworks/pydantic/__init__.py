@@ -41,12 +41,12 @@ class FieldInfo:
 
 
 class BaseModel:
+    def __class_getitem__(cls, item):
+        return cls
+
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         cls.model_fields = {}
-
-    def __class_getitem__(cls, item):
-        return cls
 
     def __init__(self, *args, **data):
         self.__dict__.update(data)

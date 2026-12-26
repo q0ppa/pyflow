@@ -55,7 +55,7 @@
         "IntRange": {"bases": ["ParamType"], "init": "*args, **kwargs"},
         "FloatRange": {"bases": ["ParamType"], "init": "*args, **kwargs"},
         "Command": {
-          "init": "self.name = name\nself.callback = callback\nself.__wrapped__ = callback\nself.params = params or []",
+          "init": "self.name = name\nself.callback = callback\nself.__wrapped__ = callback\nself.params = [] if params is None else params",
           "methods": {
             "__call__": {
               "params": "self, *args, **kwargs",
@@ -74,14 +74,20 @@
               "params": "self, *args, **kwargs",
               "behavior": "custom",
               "body": [
-                "return self(*args, **kwargs)"
+                "if self.callback is not None:",
+                "    if args or kwargs:",
+                "        return self.callback(*args, **kwargs)",
+                "    _argv = []",
+                "    _kw = {}",
+                "    return self.callback(*_argv, **_kw)",
+                "return None"
               ]
             }
           }
         },
         "Group": {
           "bases": ["Command"],
-          "init": "self.name = name\nself.callback = callback\nself.__wrapped__ = callback\nself.params = []\nself.commands = dict(commands or {})",
+          "init": "self.name = name\nself.callback = callback\nself.__wrapped__ = callback\nself.params = []\nself.commands = dict(commands) if commands is not None else {}",
           "methods": {
             "add_command": {
               "params": "self, cmd, name=None",
@@ -94,7 +100,11 @@
               "params": "self, name=None, *attrs, **kwargs",
               "behavior": "custom",
               "body": [
-                "return self._wrap_member_command"
+                "def _decorator(fn):",
+                "    cmd = Command(name=getattr(fn, '__name__', None), callback=fn)",
+                "    self.add_command(cmd)",
+                "    return cmd",
+                "return _decorator"
               ]
             },
             "_wrap_member_command": {
@@ -110,7 +120,11 @@
               "params": "self, name=None, *attrs, **kwargs",
               "behavior": "custom",
               "body": [
-                "return self._wrap_member_group"
+                "def _decorator(fn):",
+                "    grp = Group(name=getattr(fn, '__name__', None), callback=fn)",
+                "    self.add_command(grp)",
+                "    return grp",
+                "return _decorator"
               ]
             },
             "_wrap_member_group": {
@@ -144,14 +158,18 @@
           "params": "name=None, cls=None, **attrs",
           "behavior": "custom",
           "body": [
-            "return _wrap_command"
+            "def _decorator(fn):",
+            "    return Command(name=getattr(fn, '__name__', None), callback=fn)",
+            "return _decorator"
           ]
         },
         "group": {
           "params": "name=None, cls=None, **attrs",
           "behavior": "custom",
           "body": [
-            "return _wrap_group"
+            "def _decorator(fn):",
+            "    return Group(name=getattr(fn, '__name__', None), callback=fn)",
+            "return _decorator"
           ]
         },
         "option": {"params": "*param_decls, **attrs", "behavior": "decorator_wrapper"},

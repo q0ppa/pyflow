@@ -43,7 +43,6 @@ class Typer:
 
         return _decorator
 
-    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_typer_command(self, fn):
         cmd = _TyperCommand(callback=fn)
         self.registered_commands.append(cmd)

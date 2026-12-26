@@ -131,8 +131,7 @@
         "_wrap_dataclass_transform": {"params": "cls", "behavior": "decorator_passthrough"},
         "dataclass_transform": {
           "params": "*args, **kwargs",
-          "behavior": "custom",
-          "body": ["return _wrap_dataclass_transform"]
+          "behavior": "decorator_wrapper"
         },
         "NewType": {
           "params": "name, tp",

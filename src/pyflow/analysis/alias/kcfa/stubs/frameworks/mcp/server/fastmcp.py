@@ -22,7 +22,6 @@ class FastMCP:
 
         return _decorator
 
-    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_tool(self, fn):
         self._tools.append(fn)
         return fn

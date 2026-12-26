@@ -486,7 +486,7 @@
     "triton": {
       "functions": {
         "_wrap_triton_jit": {"params": "fn", "behavior": "decorator_passthrough"},
-        "jit": {"params": "fn=None, **kwargs", "behavior": "custom", "body": ["return _wrap_triton_jit"]},
+        "jit": {"params": "fn=None, **kwargs", "behavior": "decorator_wrapper"},
         "autotune": {"params": "configs, key, *args, **kwargs", "behavior": "decorator_wrapper"},
         "heuristics": {"params": "values", "behavior": "decorator_wrapper"},
         "cdiv": {"params": "x, div", "behavior": "return_int"},

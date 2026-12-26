@@ -78,7 +78,13 @@
         "fixture": {
           "params": "fixture_function=None, *args, **kwargs",
           "behavior": "custom",
-          "body": ["return _wrap_fixture"]
+          "body": [
+            "if fixture_function is not None and not isinstance(fixture_function, str):",
+            "    return fixture_function",
+            "def _decorator(fn):",
+            "    return fn",
+            "return _decorator"
+          ]
         },
         "raises": {"params": "expected_exception, *args, **kwargs", "behavior": "return_fresh", "target_class": "_RaisesContext"},
         "warns": {"params": "expected_warning=Warning, *args, **kwargs", "behavior": "return_fresh", "target_class": "_RaisesContext"},

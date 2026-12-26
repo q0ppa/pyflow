@@ -282,12 +282,67 @@ def _is_class_segment(segment: str) -> bool:
     return bool(clean) and clean[0].isupper() and not clean.isupper()
 
 
+def _imported_names(mod_spec: ModuleSpec) -> Set[str]:
+    """Return local names bound by import statements declared on ``mod_spec``."""
+    names: Set[str] = set()
+    for imp in mod_spec.imports:
+        try:
+            tree = ast.parse(imp)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name.split(".")[0])
+    return names
+
+
+def _init_assigned_attrs(
+    mod_spec: ModuleSpec, cls_name: str, _seen: Optional[Set[str]] = None
+) -> Set[str]:
+    """Return ``self.<attr>`` names assigned in ``cls_name``'s or its local bases' init."""
+    seen = set() if _seen is None else _seen
+    if cls_name in seen:
+        return set()
+    seen.add(cls_name)
+    cls_spec = mod_spec.classes.get(cls_name)
+    if not cls_spec:
+        return set()
+    attrs: Set[str] = set()
+    init_lines: List[str] = []
+    init_method = cls_spec.get("methods", {}).get("__init__")
+    if isinstance(init_method, dict) and init_method.get("body"):
+        init_lines = list(init_method["body"])
+    elif "init" in cls_spec:
+        init_lines = str(cls_spec["init"]).splitlines()
+    if init_lines:
+        try:
+            tree = ast.parse("\n".join(init_lines))
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                    and isinstance(node.ctx, ast.Store)
+                ):
+                    attrs.add(node.attr)
+    for base in cls_spec.get("bases", ()):
+        if base in mod_spec.classes:
+            attrs.update(_init_assigned_attrs(mod_spec, base, seen))
+    return attrs
+
+
 def _callable_member_exists(mod_spec: ModuleSpec, member: str) -> bool:
     return (
         member in mod_spec.functions
         or member in mod_spec.classes
         or member in mod_spec.globals
         or member in mod_spec.reexports
+        or member in _imported_names(mod_spec)
     )
 
 
@@ -338,6 +393,8 @@ def _apply_sibling_call(
         mod_name = ".".join(parts[:class_idx])
         cls_name = parts[class_idx]
         mod_spec = modules.setdefault(mod_name, ModuleSpec())
+        if cls_name not in mod_spec.classes and cls_name in _imported_names(mod_spec):
+            return
         cls_spec = mod_spec.classes.setdefault(cls_name, {})
         if typestate_action == "open" and "context_manager" not in cls_spec:
             is_async = any(hint in call_name for hint in _ASYNC_CLASS_HINTS)
@@ -345,6 +402,8 @@ def _apply_sibling_call(
         if class_idx + 1 == len(parts) - 1:
             method_name = parts[-1]
             if method_name not in {"__init__", "__new__"}:
+                if method_name in _init_assigned_attrs(mod_spec, cls_name):
+                    return
                 methods = cls_spec.setdefault("methods", {})
                 if method_name not in methods:
                     methods[method_name] = {
@@ -354,6 +413,8 @@ def _apply_sibling_call(
         elif class_idx + 1 < len(parts) - 1:
             # Attribute chain on an instance such as ``Request.query_params.get``.
             attr_name = parts[class_idx + 1]
+            if attr_name in _init_assigned_attrs(mod_spec, cls_name):
+                return
             attrs = cls_spec.setdefault("attributes", {})
             attrs.setdefault(attr_name, "{}")
         return
@@ -783,19 +844,28 @@ def _merge_pyi_spec_additive(target: ModuleSpec, pyi_spec: ModuleSpec) -> None:
             target.classes[cls_name] = cls_raw
         else:
             existing = target.classes[cls_name]
+            init_attrs = _init_assigned_attrs(target, cls_name)
             for section in ("attributes", "properties", "methods", "classmethods", "staticmethods"):
                 if section in cls_raw:
                     dest = existing.setdefault(section, {})
                     for key, val in cls_raw[section].items():
                         if section == "methods" and key == "__init__" and "init" in existing:
                             continue
+                        if section == "properties" and key in init_attrs:
+                            continue
                         dest.setdefault(key, val)
     for func_name, func_raw in pyi_spec.functions.items():
         if not _callable_member_exists(target, func_name):
             target.functions[func_name] = func_raw
+    existing_imports = _imported_names(target)
     for imp in pyi_spec.imports:
-        if imp not in target.imports:
-            target.imports.append(imp)
+        if imp in target.imports:
+            continue
+        bound_names = _imported_names(ModuleSpec(imports=[imp]))
+        if bound_names and bound_names <= existing_imports:
+            continue
+        target.imports.append(imp)
+        existing_imports.update(bound_names)
 
 
 def synthesize_framework_modules(

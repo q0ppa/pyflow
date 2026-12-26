@@ -117,7 +117,6 @@ class Group(Command):
 
         return _decorator
 
-    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_member_command(self, fn):
         cmd = Command(name=getattr(fn, "__name__", None), callback=fn)
         self.add_command(cmd)
@@ -131,19 +130,16 @@ class Group(Command):
 
         return _decorator
 
-    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_member_group(self, fn):
         grp = Group(name=getattr(fn, "__name__", None), callback=fn)
         self.add_command(grp)
         return grp
 
 
-# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_command(fn):
     return Command(name=getattr(fn, "__name__", None), callback=fn)
 
 
-# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_group(fn):
     return Group(name=getattr(fn, "__name__", None), callback=fn)
 
