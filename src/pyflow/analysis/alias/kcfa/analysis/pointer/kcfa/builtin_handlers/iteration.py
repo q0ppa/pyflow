@@ -546,7 +546,7 @@ class _IterationBuiltinsMixin:
         if isinstance(statement, CanonCall):
             canon = (
                 scope.stmt
-                if isinstance(scope.stmt, IRScopeGraph)
+                if isinstance(scope.stmt, IRScopeGraph) and scope.stmt.blocks
                 else self.state.scope_manager.get_ir(scope.stmt, "canonical_ir")
             )
             if not isinstance(canon, IRScopeGraph):

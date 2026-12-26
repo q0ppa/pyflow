@@ -1732,7 +1732,7 @@ class _CallEffectsMixin:
             )
 
         self.state.on_each_object(
-            ("object-new", call.call_site, cls_var),
+            ("object-new", scope, context, call.call_site, cls_var),
             cls_var,
             allocate,
             obj_types=(ClassObject, BuiltinClassObject, BuiltinFunctionObject),
