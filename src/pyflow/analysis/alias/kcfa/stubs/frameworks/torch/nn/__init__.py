@@ -77,92 +77,128 @@ class Module:
 
 class Linear(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class Conv1d(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class Conv2d(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class LayerNorm(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class BatchNorm1d(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class BatchNorm2d(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class Embedding(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class Dropout(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class ReLU(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class GELU(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class SiLU(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class Softmax(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class MultiheadAttention(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class TransformerEncoderLayer(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class CrossEntropyLoss(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class MSELoss(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class BCEWithLogitsLoss(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
 
 
 class Sequential(Module):
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
         self._layers = list(args)
 
     def __iter__(self):
@@ -180,13 +216,17 @@ class Sequential(Module):
 
 class ModuleList(Module, list):
     def __init__(self, modules=None, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
         self._items = list(modules or ())
 
 
 class ModuleDict(Module, dict):
     def __init__(self, modules=None, *args, **kwargs):
-        super().__init__()
+        self._modules = {}
+        self._parameters = {}
+        self._buffers = {}
         self.update(modules or {})
 
 

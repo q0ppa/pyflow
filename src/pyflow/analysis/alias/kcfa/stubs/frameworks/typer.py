@@ -36,8 +36,14 @@ class Typer:
         self.registered_commands = []
 
     def command(self, *args, **kwargs):
-        return self._wrap_typer_command
+        def _decorator(fn):
+            cmd = _TyperCommand(callback=fn)
+            self.registered_commands.append(cmd)
+            return cmd
 
+        return _decorator
+
+    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_typer_command(self, fn):
         cmd = _TyperCommand(callback=fn)
         self.registered_commands.append(cmd)

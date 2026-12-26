@@ -18,8 +18,9 @@ from torch import utils as utils
 
 
 class device:
-    def __init__(self, *args, **kwargs):
+    def __init__(self, type=None, index=None, *args, **kwargs):
         self.type = type
+        self.index = index
 
 
 class dtype:

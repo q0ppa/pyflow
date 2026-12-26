@@ -77,7 +77,7 @@ class Command:
         self.name = name
         self.callback = callback
         self.__wrapped__ = callback
-        self.params = params or []
+        self.params = [] if params is None else params
 
     def __call__(self, *args, **kwargs):
         if self.callback is not None:
@@ -89,7 +89,13 @@ class Command:
         return None
 
     def main(self, *args, **kwargs):
-        return self(*args, **kwargs)
+        if self.callback is not None:
+            if args or kwargs:
+                return self.callback(*args, **kwargs)
+            _argv = []
+            _kw = {}
+            return self.callback(*_argv, **_kw)
+        return None
 
 
 class Group(Command):
@@ -98,42 +104,62 @@ class Group(Command):
         self.callback = callback
         self.__wrapped__ = callback
         self.params = []
-        self.commands = dict(commands or {})
+        self.commands = dict(commands) if commands is not None else {}
 
     def add_command(self, cmd, name=None):
         self.commands[name or getattr(cmd, "name", "")] = cmd
 
     def command(self, name=None, *attrs, **kwargs):
-        return self._wrap_member_command
+        def _decorator(fn):
+            cmd = Command(name=getattr(fn, "__name__", None), callback=fn)
+            self.add_command(cmd)
+            return cmd
 
+        return _decorator
+
+    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_member_command(self, fn):
         cmd = Command(name=getattr(fn, "__name__", None), callback=fn)
         self.add_command(cmd)
         return cmd
 
     def group(self, name=None, *attrs, **kwargs):
-        return self._wrap_member_group
+        def _decorator(fn):
+            grp = Group(name=getattr(fn, "__name__", None), callback=fn)
+            self.add_command(grp)
+            return grp
 
+        return _decorator
+
+    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_member_group(self, fn):
         grp = Group(name=getattr(fn, "__name__", None), callback=fn)
         self.add_command(grp)
         return grp
 
 
+# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_command(fn):
     return Command(name=getattr(fn, "__name__", None), callback=fn)
 
 
+# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_group(fn):
     return Group(name=getattr(fn, "__name__", None), callback=fn)
 
 
 def command(name=None, cls=None, **attrs):
-    return _wrap_command
+    def _decorator(fn):
+        return Command(name=getattr(fn, "__name__", None), callback=fn)
+
+    return _decorator
 
 
 def group(name=None, cls=None, **attrs):
-    return _wrap_group
+    def _decorator(fn):
+        return Group(name=getattr(fn, "__name__", None), callback=fn)
+
+    return _decorator
 
 
 def option(*param_decls, **attrs):

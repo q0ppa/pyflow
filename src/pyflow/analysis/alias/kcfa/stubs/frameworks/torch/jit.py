@@ -43,12 +43,16 @@ def save(m, f, _extra_files=None):
     return None
 
 
+# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_ignore(fn):
     return fn
 
 
 def ignore(drop=False, **kwargs):
-    return _wrap_ignore
+    def _decorator(fn):
+        return fn
+
+    return _decorator
 
 
 def unused(fn):

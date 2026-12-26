@@ -13,8 +13,8 @@ def _default_task_fn(*args, **kwargs):
 
 
 class AsyncResult:
-    def __init__(self, result=None, *args, **kwargs):
-        self.id = id or ""
+    def __init__(self, result=None, id=None, *args, **kwargs):
+        self.id = "" if id is None else id
         self.result = result
 
     def get(self, timeout=None, propagate=True, interval=0.5, *args, **kwargs):
@@ -46,7 +46,7 @@ class GroupResult:
 
 class Task:
     def __init__(self, fn=None, name=None, *args, **kwargs):
-        self._fn = fn or _default_task_fn
+        self._fn = _default_task_fn if fn is None else fn
         self.__wrapped__ = fn
         self.name = name or getattr(fn, "__name__", "")
 
@@ -54,14 +54,22 @@ class Task:
         return self._fn(*args, **kwargs)
 
     def delay(self, *args, **kwargs):
-        res = self(*args, **kwargs)
-        return AsyncResult(result=res)
+        res = self._fn(*args, **kwargs)
+        cls = AsyncResult
+        ar = object.__new__(cls)
+        ar.id = ""
+        ar.result = res
+        return ar
 
     def apply_async(self, args=None, kwargs=None, *pargs, **options):
         _args = args or ()
         _kwargs = kwargs or {}
-        res = self(*_args, **_kwargs)
-        return AsyncResult(result=res)
+        res = self._fn(*_args, **_kwargs)
+        cls = AsyncResult
+        ar = object.__new__(cls)
+        ar.id = ""
+        ar.result = res
+        return ar
 
     def s(self, *args, **kwargs):
         return Signature(self, args=args, kwargs=kwargs)
@@ -94,13 +102,27 @@ class Celery:
         self.conf = {}
         self.tasks = {}
 
+    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_task(self, fn):
-        task_obj = Task(fn=fn)
+        cls = Task
+        task_obj = object.__new__(cls)
+        task_obj._fn = fn
+        task_obj.__wrapped__ = fn
+        task_obj.name = getattr(fn, "__name__", "")
         self.tasks[task_obj.name] = task_obj
         return task_obj
 
     def task(self, *args, **opts):
-        return self._wrap_task
+        def _decorator(fn):
+            cls = Task
+            task_obj = object.__new__(cls)
+            task_obj._fn = fn
+            task_obj.__wrapped__ = fn
+            task_obj.name = getattr(fn, "__name__", "")
+            self.tasks[task_obj.name] = task_obj
+            return task_obj
+
+        return _decorator
 
     def send_task(self, name, args=None, kwargs=None, **options):
         return AsyncResult()
@@ -112,12 +134,26 @@ class Celery:
         return None
 
 
+# Retained for special_calls.py bare-decorator dispatch.
 def _wrap_shared_task(fn):
-    return Task(fn=fn)
+    cls = Task
+    task_obj = object.__new__(cls)
+    task_obj._fn = fn
+    task_obj.__wrapped__ = fn
+    task_obj.name = getattr(fn, "__name__", "")
+    return task_obj
 
 
 def shared_task(*args, **kwargs):
-    return _wrap_shared_task
+    def _decorator(fn):
+        cls = Task
+        task_obj = object.__new__(cls)
+        task_obj._fn = fn
+        task_obj.__wrapped__ = fn
+        task_obj.name = getattr(fn, "__name__", "")
+        return task_obj
+
+    return _decorator
 
 
 def chain(*tasks):

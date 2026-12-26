@@ -16,8 +16,13 @@ class FastMCP:
         self._tools = []
 
     def tool(self, *args, **kwargs):
-        return self._wrap_tool
+        def _decorator(fn):
+            self._tools.append(fn)
+            return fn
 
+        return _decorator
+
+    # Retained for special_calls.py bare-decorator dispatch.
     def _wrap_tool(self, fn):
         self._tools.append(fn)
         return fn
