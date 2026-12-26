@@ -85,7 +85,13 @@ def _wrap_fixture(fn):
 
 
 def fixture(fixture_function=None, *args, **kwargs):
-    return _wrap_fixture
+    if fixture_function is not None and not isinstance(fixture_function, str):
+        return fixture_function
+
+    def _decorator(fn):
+        return fn
+
+    return _decorator
 
 
 def raises(expected_exception, *args, **kwargs):

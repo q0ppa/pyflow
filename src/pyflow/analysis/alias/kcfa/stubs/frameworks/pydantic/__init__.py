@@ -41,7 +41,9 @@ class FieldInfo:
 
 
 class BaseModel:
-    model_fields = {}
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.model_fields = {}
 
     def __class_getitem__(cls, item):
         return cls
@@ -54,7 +56,7 @@ class BaseModel:
         return dict(self.__dict__)
 
     def dict(self, *args, **kwargs):
-        return self.model_dump(*args, **kwargs)
+        return dict(self.__dict__)
 
     def model_dump_json(self, *args, **kwargs):
         return ""
@@ -70,31 +72,46 @@ class BaseModel:
         return clone
 
     def copy(self, *, include=None, exclude=None, update=None, deep=False):
-        return self.model_copy(update=update, deep=deep)
+        clone = type(self).__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        if update is not None:
+            clone.__dict__.update(update)
+        return clone
 
     @classmethod
     def model_validate(cls, obj, *args, **kwargs):
+        instance = cls.__new__(cls)
         if isinstance(obj, dict):
-            return cls(**obj)
-        return cls()
+            instance.__dict__.update(obj)
+        _initialize_fields(instance, instance.__dict__)
+        return instance
 
     @classmethod
     def model_validate_json(cls, json_data, *args, **kwargs):
-        return cls()
+        instance = cls.__new__(cls)
+        _initialize_fields(instance, instance.__dict__)
+        return instance
 
     @classmethod
     def model_construct(cls, _fields_set=None, **values):
-        return cls(**values)
+        instance = cls.__new__(cls)
+        instance.__dict__.update(values)
+        _initialize_fields(instance, instance.__dict__)
+        return instance
 
     @classmethod
     def parse_obj(cls, obj):
+        instance = cls.__new__(cls)
         if isinstance(obj, dict):
-            return cls(**obj)
-        return cls()
+            instance.__dict__.update(obj)
+        _initialize_fields(instance, instance.__dict__)
+        return instance
 
     @classmethod
     def parse_raw(cls, b, *args, **kwargs):
-        return cls()
+        instance = cls.__new__(cls)
+        _initialize_fields(instance, instance.__dict__)
+        return instance
 
 
 class BaseSettings(BaseModel):
