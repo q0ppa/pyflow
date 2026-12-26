@@ -66,13 +66,19 @@ class defaultdict(dict):
     def __missing__(self, key):
         if self.default_factory is None:
             raise KeyError(key)
-        self[key] = self.default_factory()
-        return self[key]
+        value = self.default_factory()
+        self[key] = value
+        return value
 
     def __getitem__(self, key):
-        if key in self:
+        # Avoid both ``key in self`` (whose fallback probes ``self.__getitem__``)
+        # and ``self.__missing__(key)`` (2-hop context under k=1), which
+        # otherwise merge every ``defaultdict`` instance's ``default_factory``.
+        if self.default_factory is None:
             return self.get(key)
-        return self.__missing__(key)
+        value = self.default_factory()
+        self[key] = value
+        return self.get(key)
 
 
 class OrderedDict(dict):

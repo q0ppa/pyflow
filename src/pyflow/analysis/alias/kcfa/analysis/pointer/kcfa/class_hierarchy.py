@@ -58,23 +58,25 @@ class ClassHierarchyManager:
         if class_obj.kind != AllocKind.CLASS:
             raise ValueError(f"Expected CLASS object, got {class_obj.kind}")
 
-        if class_obj not in self._bases:
-            self._bases[class_obj] = base_objects or []
+        if class_obj in self._bases:
+            return
 
-            # Register by name for lookup
-            class_name = class_obj.alloc_site.name
-            if class_name:
-                if class_name not in self._classes_by_name:
-                    self._classes_by_name[class_name] = set()
-                self._classes_by_name[class_name].add(class_obj)
+        bases = list(base_objects) if base_objects else []
+        self._bases[class_obj] = bases
+
+        # Register by name for lookup
+        class_name = class_obj.alloc_site.name
+        if class_name:
+            if class_name not in self._classes_by_name:
+                self._classes_by_name[class_name] = set()
+            self._classes_by_name[class_name].add(class_obj)
 
         # Register in subclasses of bases
-        if base_objects:
-            for base_obj in base_objects:
-                if base_obj not in self._subclasses:
-                    self._subclasses[base_obj] = []
-                if class_obj not in self._subclasses[base_obj]:
-                    self._subclasses[base_obj].append(class_obj)
+        for base_obj in bases:
+            if base_obj not in self._subclasses:
+                self._subclasses[base_obj] = []
+            if class_obj not in self._subclasses[base_obj]:
+                self._subclasses[base_obj].append(class_obj)
 
         # Invalidate MRO cache for this class and its subclasses
         self._invalidate_mro_cache(class_obj)
@@ -94,10 +96,18 @@ class ClassHierarchyManager:
                     if class_obj in self._subclasses[old_base]:
                         self._subclasses[old_base].remove(class_obj)
 
-        # Add with new bases. add_class() intentionally preserves existing
-        # entries, so update the base map directly here.
-        self._bases[class_obj] = base_objects
-        for base_obj in base_objects:
+        # Add with new bases. add_class() preserves existing entries, so
+        # register/update the base map directly here and keep name lookup
+        # consistent for classes first seen via update_bases().
+        if class_obj not in self._bases:
+            class_name = class_obj.alloc_site.name
+            if class_name:
+                if class_name not in self._classes_by_name:
+                    self._classes_by_name[class_name] = set()
+                self._classes_by_name[class_name].add(class_obj)
+        bases = list(base_objects)
+        self._bases[class_obj] = bases
+        for base_obj in bases:
             if base_obj not in self._subclasses:
                 self._subclasses[base_obj] = []
             if class_obj not in self._subclasses[base_obj]:
@@ -190,7 +200,9 @@ class ClassHierarchyManager:
 
 
 def compute_c3_mro(
-    class_obj: "AbstractObject", hierarchy: ClassHierarchyManager
+    class_obj: "AbstractObject",
+    hierarchy: ClassHierarchyManager,
+    _visiting: Optional[Set["AbstractObject"]] = None,
 ) -> List["AbstractObject"]:
     """Compute C3 linearization (MRO) for a class.
 
@@ -211,8 +223,14 @@ def compute_c3_mro(
         List of class objects in MRO order
 
     Raises:
-        MROError: If inheritance graph is inconsistent
+        MROError: If inheritance graph is cyclic or inconsistent
     """
+    if _visiting is None:
+        _visiting = set()
+    if class_obj in _visiting:
+        class_name = class_obj.alloc_site.name or str(class_obj)
+        raise MROError(f"Cannot create consistent MRO: cyclic inheritance involving {class_name}")
+
     # Get direct bases
     bases = hierarchy.get_bases(class_obj)
 
@@ -222,13 +240,17 @@ def compute_c3_mro(
         return [class_obj]
 
     # Compute MRO for each base recursively
-    base_mros = []
-    for base_obj in bases:
-        if not hierarchy.has_class(base_obj):
-            # Unknown base class - conservatively add to hierarchy
-            hierarchy.add_class(base_obj)
-        base_mro = compute_c3_mro(base_obj, hierarchy)
-        base_mros.append(base_mro)
+    _visiting.add(class_obj)
+    try:
+        base_mros = []
+        for base_obj in bases:
+            if not hierarchy.has_class(base_obj):
+                # Unknown base class - conservatively add to hierarchy
+                hierarchy.add_class(base_obj)
+            base_mro = compute_c3_mro(base_obj, hierarchy, _visiting)
+            base_mros.append(base_mro)
+    finally:
+        _visiting.discard(class_obj)
 
     # C3 linearization: L(C) = [C] + merge(L(B1), L(B2), ..., [B1, B2, ...])
     merged = _c3_merge(base_mros + [bases])

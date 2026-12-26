@@ -269,6 +269,9 @@ class BaseResolutionProcessor(Processor):
                     owner,
                     "cannot determine __mro_entries__ tuple length",
                 )
+                # Keep the class object published soundly even when the
+                # returned tuple length is dynamic or unknown.
+                solver.state.record_effective_base_sequence(owner, position, ())
                 continue
             if tuple_length == 0:
                 solver.state.record_effective_base_sequence(owner, position, ())
@@ -329,6 +332,7 @@ class BaseResolutionProcessor(Processor):
                     "__mro_entries__ tuple contains a non-class value",
                 )
             if not options:
+                solver.state.record_effective_base_sequence(owner, position, ())
                 return
             position_options.append(options)
 

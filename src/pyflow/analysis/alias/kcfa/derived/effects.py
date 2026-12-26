@@ -268,73 +268,258 @@ def _call_effects(query):
     return external, gaps
 
 
-def _summarize(query, scope, external, gaps):
+class _EffectsCache:
+    """Per-run caches eliminating repeated string/span/path/binding work."""
+
+    __slots__ = (
+        "scope_info",
+        "site_info",
+        "access_info",
+        "obj_str",
+        "child_flags",
+        "binding_raw",
+        "paths_by_roots",
+        "field_cache",
+        "completeness_for_fn",
+        "owners_cache",
+        "allocators_get",
+        "obj_scope_get",
+        "query",
+    )
+
+    def __init__(self, query: ModRefQuery):
+        self.query = query
+        self.scope_info: dict = {}
+        self.site_info: dict = {}
+        self.access_info: dict = {}
+        self.obj_str: dict = {}
+        self.child_flags: dict = {}
+        self.binding_raw: dict = {}
+        self.paths_by_roots: dict = {}
+        self.field_cache: dict = {}
+        self.completeness_for_fn: dict = {}
+        self.owners_cache: dict = {}
+        self.allocators_get = query.allocators.get
+        self.obj_scope_get = query.result.state.obj_scope.get
+
+    def get_scope_info(self, scope) -> tuple[str, str]:
+        info = self.scope_info.get(scope)
+        if info is None:
+            info = (scope.stmt.get_qualname(), str(scope.context))
+            self.scope_info[scope] = info
+        return info
+
+    def get_site_info(self, site) -> tuple[int, int, tuple[str, ...]]:
+        info = self.site_info.get(site)
+        if info is None:
+            span = getattr(site, "resolved_span", None) or site.span
+            field = self.field_cache.get(site)
+            if field is None:
+                field = _field(site)
+                self.field_cache[site] = field
+            info = (span.lineno, span.col_offset, field)
+            self.site_info[site] = info
+        return info
+
+    def get_access_info(self, access) -> tuple[str, str, int, int, str, bool, tuple[str, ...]]:
+        info = self.access_info.get(access)
+        if info is None:
+            qname, ctx_str = self.get_scope_info(access.scope)
+            lineno, col_offset, field = self.get_site_info(access.site)
+            info = (qname, ctx_str, lineno, col_offset, access.operation, access.write, field)
+            self.access_info[access] = info
+        return info
+
+    def get_obj_str(self, obj) -> str:
+        text = self.obj_str.get(obj)
+        if text is None:
+            text = str(obj)
+            self.obj_str[obj] = text
+        return text
+
+    def get_child_flags(self, child) -> tuple[bool, bool, bool]:
+        flags = self.child_flags.get(child)
+        if flags is None:
+            st = child.stmt
+            flags = (
+                bool(st.is_generator or st.is_async),
+                any(isinstance(b.terminator, Raise) for b in st.blocks),
+                bool(st.lexical.has_dynamic_exec),
+            )
+            self.child_flags[child] = flags
+        return flags
+
+    def get_binding_raw(self, child) -> tuple:
+        raw = self.binding_raw.get(child)
+        if raw is None:
+            graph = child.stmt
+            lex = graph.lexical
+            qname, ctx_str = self.get_scope_info(child)
+            items = []
+            for _, site in graph.iter_instrs():
+                name = _binding_write(site)
+                if name is None:
+                    continue
+                if name in lex.globals:
+                    owner = child.module
+                elif name in lex.nonlocals:
+                    owner = _captured_owner(self.query, child, name)
+                else:
+                    continue
+                kind = "global" if owner == child.module else "capture"
+                owner_qname, _ = self.get_scope_info(owner)
+                span = getattr(site, "resolved_span", None) or site.span
+                op = "delete" if isinstance(site, DeleteVar) else "rebind"
+                items.append(
+                    (
+                        owner,
+                        (
+                            kind,
+                            f"{owner_qname}.{name}",
+                            (),
+                            True,
+                            op,
+                            qname,
+                            ctx_str,
+                            span.lineno,
+                            span.col_offset,
+                        ),
+                    )
+                )
+            raw = tuple(items)
+            self.binding_raw[child] = raw
+        return raw
+
+    def get_paths(self, objects) -> dict:
+        if not objects:
+            return {}
+        cached = self.paths_by_roots.get(objects)
+        if cached is None:
+            cached = self.query.paths(objects)
+            self.paths_by_roots[objects] = cached
+        return cached
+
+    def get_fn_reasons(self, scope) -> tuple[str, ...]:
+        reasons = self.completeness_for_fn.get(scope)
+        if reasons is None:
+            reasons = self.query.result.completeness.for_function(scope).reasons
+            self.completeness_for_fn[scope] = reasons
+        return reasons
+
+
+def _summarize(query, scope, external, gaps, *, _cache: _EffectsCache | None = None):
+    if _cache is None:
+        _cache = _EffectsCache(query)
     graph = scope.stmt
     callees = query.reachable_scopes(scope)
-    reached = {s for s in callees if s in query.scopes and isinstance(s.stmt, IRScopeGraph)}
-    effects = set()
-    unknown = set(query.result.completeness.for_function(scope).reasons)
+    query_scopes = query.scopes
+    reached = {s for s in callees if s in query_scopes and isinstance(s.stmt, IRScopeGraph)}
+    effect_keys: set[tuple] = set()
+    unknown = set(_cache.get_fn_reasons(scope))
+    get_scope_info = _cache.get_scope_info
     for child in callees - reached:
-        unknown.add(f"excluded callee: {child.stmt.get_qualname()}")
+        child_qname, _ = get_scope_info(child)
+        unknown.add(f"excluded callee: {child_qname}")
+    get_child_flags = _cache.get_child_flags
+    get_binding_raw = _cache.get_binding_raw
     for child in reached:
-        effects.update(external.get(child, ()))
-        effects.update(_binding_effects(query, child, reached))
-        unknown.update(gaps.get(child, ()))
-        if child.stmt.is_generator or child.stmt.is_async:
+        ext_ops = external.get(child)
+        if ext_ops:
+            for e in ext_ops:
+                effect_keys.add(
+                    (
+                        e.kind,
+                        e.root,
+                        e.path,
+                        e.write,
+                        e.operation,
+                        e.scope,
+                        e.context,
+                        e.line,
+                        e.column,
+                    )
+                )
+        for owner, raw_effect in get_binding_raw(child):
+            # A closure writing a local of the enclosing function does not
+            # cause a nonlocal write from the enclosing function's perspective.
+            if owner not in reached:
+                effect_keys.add(raw_effect)
+        child_gaps = gaps.get(child)
+        if child_gaps:
+            unknown.update(child_gaps)
+        is_deferred, has_raise, has_dynamic_exec = get_child_flags(child)
+        if is_deferred:
             unknown.add("deferred execution")
-        if any(isinstance(b.terminator, Raise) for b in child.stmt.blocks):
+        if has_raise:
             unknown.add("possible exception escape")
-        if child.stmt.lexical.has_dynamic_exec:
+        if has_dynamic_exec:
             unknown.add("dynamic scope")
 
     paths = defaultdict(list)
     inputs = set()
+    get_paths = _cache.get_paths
     for kind, name, objects in _roots(query, scope, reached):
         if kind in {"argument", "receiver"} and not objects:
             unknown.add(f"unresolved input: {name}")
-        for obj, path in query.paths(objects).items():
+        is_arg = kind in {"argument", "receiver"}
+        for obj, path in get_paths(objects).items():
             paths[obj].append((kind, name, path))
-            if kind in {"argument", "receiver"} and is_mutable(obj):
+            if is_arg and is_mutable(obj):
                 inputs.add(obj)
 
     # Some constructor models record only the source span, not obj_scope.
-    owners = {(s.stmt.get_qualname(), s.context) for s in reached}
+    owners = None
+    allocators_get = _cache.allocators_get
+    obj_scope_get = _cache.obj_scope_get
 
     def allocated_here(obj):
+        nonlocal owners
         # Several calling contexts may deliberately share a heap identity.
         # A single last-writer owner would make freshness schedule-dependent.
-        origins = query.allocators.get(obj)
+        origins = allocators_get(obj)
         if origins:
             return origins.issubset(reached)
-        owner = query.result.state.obj_scope.get(obj)
+        owner = obj_scope_get(obj)
         if owner is not None:
             return owner in reached
+        if owners is None:
+            owners = {(get_scope_info(s)[0], s.context) for s in reached}
         return (obj.alloc_site.resolved_span.qualname, obj.context) in owners
 
+    get_access_info = _cache.get_access_info
+    get_obj_str = _cache.get_obj_str
+    accesses_get = query.accesses.get
+    paths_get = paths.get
+    add_effect = effect_keys.add
     for child in reached:
-        for access in query.accesses.get(child, ()):
+        child_accesses = accesses_get(child)
+        if not child_accesses:
+            continue
+        for access in child_accesses:
             obj = access.target
-            locations = paths.get(obj)
+            locations = paths_get(obj)
             if not locations:
                 if allocated_here(obj):
-                    locations = [("local", str(obj), ())]
+                    locations = (("local", get_obj_str(obj), ()),)
                 elif access.write:
-                    unknown.add(
-                        f"unclassified write: {access.scope.stmt.get_qualname()}:{access.site.span.lineno}"
-                    )
-                    locations = [("unknown", str(obj), ())]
+                    acc_qname, _, _, _, _, _, _ = get_access_info(access)
+                    unknown.add(f"unclassified write: {acc_qname}:{access.site.span.lineno}")
+                    locations = (("unknown", get_obj_str(obj), ()),)
                 else:
                     continue
+            qname, ctx_str, lineno, col_offset, operation, write, field = get_access_info(access)
             for kind, name, path in locations:
-                effects.add(
-                    _operation(
-                        access.scope,
-                        access.site,
+                add_effect(
+                    (
                         kind,
                         name,
-                        access.operation,
-                        write=access.write,
-                        path=path + _field(access.site),
+                        path + field,
+                        write,
+                        operation,
+                        qname,
+                        ctx_str,
+                        lineno,
+                        col_offset,
                     )
                 )
 
@@ -344,7 +529,11 @@ def _summarize(query, scope, external, gaps):
         for obj in returns
         for kind, name, path in paths.get(obj, ())
     }
-    shares = bool(inputs & query.reachable_objects(returns))
+    ret_paths = get_paths(returns)
+    if len(inputs) <= len(ret_paths):
+        shares = any(obj in ret_paths for obj in inputs)
+    else:
+        shares = any(obj in inputs for obj in ret_paths)
     fresh = None
     if returns and not unknown:
         if all(obj in paths for obj in returns):
@@ -355,10 +544,12 @@ def _summarize(query, scope, external, gaps):
             for obj in returns
         ):
             fresh = True
+    _, scope_ctx_str = get_scope_info(scope)
+    effects = tuple(FunctionEffect(*key) for key in sorted(effect_keys))
     return FunctionEffectSummary(
         graph.qualname,
-        str(scope.context),
-        tuple(sorted(effects)),
+        scope_ctx_str,
+        effects,
         tuple(sorted(aliases)),
         fresh,
         shares if shares or not unknown else None,
@@ -370,7 +561,8 @@ def _summarize(query, scope, external, gaps):
 def infer_function_effects(query: ModRefQuery) -> FunctionFacts:
     """Derive per-context effects without selecting any contract policy."""
     external, gaps = _call_effects(query)
+    cache = _EffectsCache(query)
     functions = (s for s in query.scopes if isinstance(s.stmt, IRScopeGraph) and s.stmt.func_meta)
-    summaries = [_summarize(query, s, external, gaps) for s in functions]
+    summaries = [_summarize(query, s, external, gaps, _cache=cache) for s in functions]
     summaries.sort(key=lambda s: (s.function, s.context, s.effects))
     return FunctionFacts(tuple(summaries), query.result.complete)

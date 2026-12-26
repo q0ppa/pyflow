@@ -422,30 +422,42 @@ class _DynamicEvalMixin:
             )
             return True
 
-        if len(call.args) > 1:
-            # ``exec(code, ns)`` / ``eval(expr, ns)`` write or read through an
-            # explicit namespace.  Mark the semantic gap and also conservatively
-            # model constant-source namespace reads/writes against ``ns``.
+        kw_ns_vars = [
+            arg_var
+            for kw_name, arg_var in call.kwargs
+            if kw_name in ("globals", "locals") or kw_name is None
+        ]
+        if len(call.args) > 1 or kw_ns_vars:
+            # ``exec(code, ns)`` / ``eval(expr, ns)`` (including keyword
+            # ``globals=`` / ``locals=`` / ``**kwargs``) write or read through
+            # an explicit namespace.  Mark the semantic gap and also
+            # conservatively model constant-source namespace reads/writes
+            # against ``ns`` / ``globals``.
             target = (
                 self.state.get_variable(scope, context, call.target)
                 if call.target is not None
                 else None
             )
-            ns_var = call.args[-1] if len(call.args) >= 3 else call.args[1]
-            globals_ns_var = call.args[1]
-            incomplete_vars = tuple(
-                v
-                for v in (
-                    target,
-                    self.state.get_variable(scope, context, ns_var),
-                    (
-                        self.state.get_variable(scope, context, globals_ns_var)
-                        if globals_ns_var is not ns_var
-                        else None
-                    ),
-                )
-                if v is not None
+            ns_var = (
+                call.args[-1]
+                if len(call.args) >= 3
+                else (call.args[1] if len(call.args) >= 2 else None)
             )
+            globals_ns_var = call.args[1] if len(call.args) >= 2 else None
+            for kw_name, arg_var in call.kwargs:
+                if kw_name == "globals" and globals_ns_var is None:
+                    globals_ns_var = arg_var
+                elif kw_name == "locals" and ns_var is None:
+                    ns_var = arg_var
+            if ns_var is None and globals_ns_var is not None:
+                ns_var = globals_ns_var
+            if globals_ns_var is None and ns_var is not None:
+                globals_ns_var = ns_var
+            raw_vars = [target]
+            for v in (ns_var, globals_ns_var, *kw_ns_vars):
+                if v is not None:
+                    raw_vars.append(self.state.get_variable(scope, context, v))
+            incomplete_vars = tuple(dict.fromkeys(v for v in raw_vars if v is not None))
             self.mark_semantic_incomplete(
                 variables=incomplete_vars,
                 scopes=(scope,),
@@ -475,7 +487,7 @@ class _DynamicEvalMixin:
                                     ),
                                 ),
                             )
-                    if source_text_list := code_strings:
+                    if (source_text_list := code_strings) and ns_var is not None:
                         from pyflow.frontend.canonical.lower import lower_code_string_to_graph
 
                         for source_text in source_text_list:
@@ -507,7 +519,10 @@ class _DynamicEvalMixin:
                                                 target=call.target,
                                             ),
                                         )
-                                        if globals_ns_var is not ns_var:
+                                        if (
+                                            globals_ns_var is not None
+                                            and globals_ns_var is not ns_var
+                                        ):
                                             self.add_constraint(
                                                 scope,
                                                 context,
@@ -551,7 +566,10 @@ class _DynamicEvalMixin:
                                                         target=tmp_v,
                                                     ),
                                                 )
-                                                if globals_ns_var is not ns_var:
+                                                if (
+                                                    globals_ns_var is not None
+                                                    and globals_ns_var is not ns_var
+                                                ):
                                                     self.add_constraint(
                                                         scope,
                                                         context,
