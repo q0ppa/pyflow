@@ -20,7 +20,8 @@ class QueryParams(dict):
 
 class State:
     def __init__(self, state=None, *args, **kwargs):
-        self.__dict__.update(state or {})
+        if state is not None:
+            self.__dict__.update(state)
 
     def __getattr__(self, key=None):
         return object()
@@ -43,9 +44,6 @@ class UploadFile:
 
     async def close(self):
         return None
-
-    def filename(self, *args, **kwargs):
-        return object()
 
 
 __all__ = ["URL", "Headers", "QueryParams", "State", "UploadFile"]

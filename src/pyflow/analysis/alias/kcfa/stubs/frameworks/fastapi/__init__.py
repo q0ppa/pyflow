@@ -145,26 +145,6 @@ class FastAPI(Starlette, APIRouter):
         self.state = {}
 
 
-class Request:
-    query_params = {}
-    path_params = {}
-    headers = {}
-    cookies = {}
-
-    def json(self, *args, **kwargs):
-        return object()
-
-    def body(self, *args, **kwargs):
-        return object()
-
-    def form(self, *args, **kwargs):
-        return object()
-
-
-class Response:
-    pass
-
-
 def Depends(dependency=None, *, use_cache=True):
     if dependency is not None:
         return dependency()

@@ -14,23 +14,6 @@ from starlette.responses import (
     StreamingResponse,
 )
 
-
-class JSONResponse:
-    pass
-
-
-class HTMLResponse:
-    pass
-
-
-class RedirectResponse:
-    pass
-
-
-class FileResponse:
-    pass
-
-
 __all__ = [
     "FileResponse",
     "HTMLResponse",

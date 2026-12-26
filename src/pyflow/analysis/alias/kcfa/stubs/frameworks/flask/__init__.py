@@ -178,8 +178,13 @@ def render_template_string(source, **context):
     return ""
 
 
+_DefaultResponse = Response
+
+
 def redirect(location, code=302, Response=None):
-    return Response()
+    if Response is not None:
+        return Response()
+    return _DefaultResponse()
 
 
 def url_for(endpoint, **values):
