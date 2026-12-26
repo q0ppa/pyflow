@@ -133,7 +133,13 @@ class Thread:
 
 class Timer(Thread):
     def __init__(self, interval, function, args=None, kwargs=None):
-        super().__init__(target=function, args=args or (), kwargs=kwargs)
+        self._target = function
+        self._args = args if args is not None else ()
+        self._kwargs = kwargs if kwargs is not None else {}
+        self.name = "Thread"
+        self.daemon = False
+        self.ident = 1
+        self.native_id = 1
         self.interval = interval
 
     def cancel(self):

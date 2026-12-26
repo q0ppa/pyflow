@@ -1,6 +1,7 @@
 """Bundled stub for ``asyncio.events``."""
 
-from asyncio.futures import Future
+from asyncio.futures import Future, _noop_callback
+from asyncio.tasks import Task
 
 
 class Handle:
@@ -39,31 +40,67 @@ class AbstractEventLoop:
         return False
 
     def create_future(self):
-        return Future(loop=self)
+        # Bind classes locally so kcfa's object.__new__ subscription key stays context-sensitive.
+        cls = Future
+        fut = object.__new__(cls)
+        fut._loop = self
+        fut._result = None
+        fut._exception = None
+        fut._done = False
+        fut._cancelled = False
+        fut._callbacks = [_noop_callback]
+        return fut
 
     def create_task(self, coro, *, name=None, context=None):
-        return coro
+        cls = Task
+        task = object.__new__(cls)
+        task._loop = self
+        task._result = None
+        task._exception = None
+        task._done = False
+        task._cancelled = False
+        task._callbacks = [_noop_callback]
+        task._coro = coro
+        task._name = name
+        return task
 
     def call_soon(self, callback, *args, context=None):
         callback(*args)
-        return Handle(callback, args)
+        cls = Handle
+        handle = object.__new__(cls)
+        handle._callback = callback
+        handle._args = args
+        return handle
 
     def call_soon_threadsafe(self, callback, *args, context=None):
         callback(*args)
-        return Handle(callback, args)
+        cls = Handle
+        handle = object.__new__(cls)
+        handle._callback = callback
+        handle._args = args
+        return handle
 
     def call_later(self, delay, callback, *args, context=None):
         callback(*args)
-        return TimerHandle(callback, args)
+        cls = TimerHandle
+        handle = object.__new__(cls)
+        handle._callback = callback
+        handle._args = args
+        return handle
 
     def call_at(self, when, callback, *args, context=None):
         callback(*args)
-        return TimerHandle(callback, args)
+        cls = TimerHandle
+        handle = object.__new__(cls)
+        handle._callback = callback
+        handle._args = args
+        return handle
 
     async def run_in_executor(self, executor, func, *args):
         if executor is not None and hasattr(executor, "submit"):
             return executor.submit(func, *args).result()
-        return func(*args)
+        else:
+            return func(*args)
 
     def time(self):
         return 0.0

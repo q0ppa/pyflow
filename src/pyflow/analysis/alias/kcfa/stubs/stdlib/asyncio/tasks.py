@@ -1,6 +1,6 @@
 """Bundled stub for ``asyncio.tasks``."""
 
-from asyncio.futures import Future
+from asyncio.futures import Future, _noop_callback
 
 ALL_COMPLETED = "ALL_COMPLETED"
 FIRST_COMPLETED = "FIRST_COMPLETED"
@@ -9,7 +9,12 @@ FIRST_EXCEPTION = "FIRST_EXCEPTION"
 
 class Task(Future):
     def __init__(self, coro, *, loop=None, name=None, context=None):
-        super().__init__(loop=loop)
+        self._loop = loop
+        self._result = None
+        self._exception = None
+        self._done = False
+        self._cancelled = False
+        self._callbacks = [_noop_callback]
         self._coro = coro
         self._name = name
 
@@ -42,13 +47,34 @@ class Task(Future):
 
 
 def create_task(coro, *, name=None, context=None):
-    return Task(coro, name=name, context=context)
+    # Bind Task locally so kcfa's object.__new__ subscription key stays context-sensitive.
+    cls = Task
+    task = object.__new__(cls)
+    task._loop = None
+    task._result = None
+    task._exception = None
+    task._done = False
+    task._cancelled = False
+    task._callbacks = [_noop_callback]
+    task._coro = coro
+    task._name = name
+    return task
 
 
 def ensure_future(coro_or_future, *, loop=None):
     if isinstance(coro_or_future, Future):
         return coro_or_future
-    return Task(coro_or_future, loop=loop)
+    cls = Task
+    task = object.__new__(cls)
+    task._loop = loop
+    task._result = None
+    task._exception = None
+    task._done = False
+    task._cancelled = False
+    task._callbacks = [_noop_callback]
+    task._coro = coro_or_future
+    task._name = None
+    return task
 
 
 async def sleep(delay, result=None):

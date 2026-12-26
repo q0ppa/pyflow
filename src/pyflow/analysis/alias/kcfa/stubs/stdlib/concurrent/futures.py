@@ -66,8 +66,13 @@ class Future:
 
 class Executor:
     def submit(self, fn, /, *args, **kwargs):
-        fut = Future()
-        fut.set_result(fn(*args, **kwargs))
+        # Bind Future locally so kcfa's object.__new__ subscription key stays context-sensitive.
+        cls = Future
+        fut = object.__new__(cls)
+        fut._result = fn(*args, **kwargs)
+        fut._exception = None
+        fut._done = True
+        fut._callbacks = [_noop_callback]
         return fut
 
     def map(self, fn, *iterables, timeout=None, chunksize=1):
