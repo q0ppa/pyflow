@@ -1,11 +1,3 @@
-def _default_identity(value):
-    return value
-
-
-def _default_object_pairs_hook(pairs):
-    return dict(pairs)
-
-
 class JSONDecodeError(ValueError):
     def __init__(self, msg, doc, pos):
         self.msg = msg
@@ -40,20 +32,19 @@ class JSONEncoder:
 
     def encode(self, o):
         fallback = self.default(o)
-        self._encode_children(o)
-        self._encode_children(fallback)
+        stack = [o, fallback]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for key in cur:
+                    child = cur[key]
+                    self.default(child)
+                    stack.append(child)
+            if isinstance(cur, (list, tuple)):
+                for child in cur:
+                    self.default(child)
+                    stack.append(child)
         return str(fallback)
-
-    def _encode_children(self, obj):
-        if isinstance(obj, dict):
-            for key in obj:
-                child = obj[key]
-                self.default(child)
-                self._encode_children(child)
-        if isinstance(obj, (list, tuple)):
-            for child in obj:
-                self.default(child)
-                self._encode_children(child)
 
     def iterencode(self, o):
         return [self.encode(o)]
@@ -62,46 +53,50 @@ class JSONEncoder:
 class JSONDecoder:
     def __init__(
         self,
-        object_hook=_default_identity,
-        parse_float=_default_identity,
-        parse_int=_default_identity,
-        parse_constant=_default_identity,
+        object_hook=None,
+        parse_float=None,
+        parse_int=None,
+        parse_constant=None,
         strict=True,
-        object_pairs_hook=_default_object_pairs_hook,
+        object_pairs_hook=None,
     ):
-        self.object_hook = object_hook if object_hook is not None else _default_identity
+        self.object_hook = object_hook
         self.parse_float = parse_float
         self.parse_int = parse_int
         self.parse_constant = parse_constant
         self.strict = strict
-        self.object_pairs_hook = (
-            object_pairs_hook if object_pairs_hook is not None else _default_object_pairs_hook
-        )
+        self.object_pairs_hook = object_pairs_hook
 
     def decode(self, s):
         # One abstract element cell joins possible JSON values. Arrays and
         # objects point back into that cell, so nesting needs no depth cutoff.
         text = str(s)
         values = [text, None, True, False, len(text), float(text)]
-        if self.parse_float is not None:
-            values.append(self.parse_float(text))
-        if self.parse_int is not None:
-            values.append(self.parse_int(text))
-        if self.parse_constant is not None:
-            values.append(self.parse_constant(text))
+        parse_float = self.parse_float
+        if parse_float is not None:
+            values.append(parse_float(text))
+        parse_int = self.parse_int
+        if parse_int is not None:
+            values.append(parse_int(text))
+        parse_constant = self.parse_constant
+        if parse_constant is not None:
+            values.append(parse_constant(text))
         array = []
         data = {}
-        pairs = []
         for item in values:
             array.append(item)
             data[text] = item
-            pairs.append((text, item))
         values.append(array)
         values.append(data)
-        if self.object_pairs_hook is not None:
-            values.append(self.object_pairs_hook(pairs))
-        if self.object_hook is not None:
-            values.append(self.object_hook(data))
+        object_pairs_hook = self.object_pairs_hook
+        if object_pairs_hook is not None:
+            pairs = []
+            for item in values:
+                pairs.append((text, item))
+            values.append(object_pairs_hook(pairs))
+        object_hook = self.object_hook
+        if object_hook is not None:
+            values.append(object_hook(data))
         return next(iter(values))
 
     def raw_decode(self, s, idx=0):
@@ -110,23 +105,49 @@ class JSONDecoder:
 
 def loads(
     s,
-    cls=JSONDecoder,
-    object_hook=_default_identity,
-    parse_float=_default_identity,
-    parse_int=_default_identity,
-    parse_constant=_default_identity,
-    object_pairs_hook=_default_object_pairs_hook,
+    cls=None,
+    object_hook=None,
+    parse_float=None,
+    parse_int=None,
+    parse_constant=None,
+    object_pairs_hook=None,
     strict=True,
 ):
-    decoder = cls(
-        object_hook=object_hook,
-        parse_float=parse_float,
-        parse_int=parse_int,
-        parse_constant=parse_constant,
-        strict=strict,
-        object_pairs_hook=object_pairs_hook,
-    )
-    return decoder.decode(s)
+    if cls is not None:
+        if cls is not JSONDecoder:
+            decoder = cls(
+                object_hook=object_hook,
+                parse_float=parse_float,
+                parse_int=parse_int,
+                parse_constant=parse_constant,
+                strict=strict,
+                object_pairs_hook=object_pairs_hook,
+            )
+            return cls.decode(decoder, s)
+    # Inlined per call site (no 2-hop JSONDecoder.__init__/decode funnel).
+    text = str(s)
+    values = [text, None, True, False, len(text), float(text)]
+    if parse_float is not None:
+        values.append(parse_float(text))
+    if parse_int is not None:
+        values.append(parse_int(text))
+    if parse_constant is not None:
+        values.append(parse_constant(text))
+    array = []
+    data = {}
+    for item in values:
+        array.append(item)
+        data[text] = item
+    values.append(array)
+    values.append(data)
+    if object_pairs_hook is not None:
+        pairs = []
+        for item in values:
+            pairs.append((text, item))
+        values.append(object_pairs_hook(pairs))
+    if object_hook is not None:
+        values.append(object_hook(data))
+    return next(iter(values))
 
 
 def dumps(
@@ -135,46 +156,90 @@ def dumps(
     ensure_ascii=True,
     check_circular=True,
     allow_nan=True,
-    cls=JSONEncoder,
+    cls=None,
     indent=None,
     separators=None,
     default=None,
     sort_keys=False,
 ):
-    encoder = cls(
-        skipkeys=skipkeys,
-        ensure_ascii=ensure_ascii,
-        check_circular=check_circular,
-        allow_nan=allow_nan,
-        sort_keys=sort_keys,
-        indent=indent,
-        separators=separators,
-        default=default,
-    )
-    return encoder.encode(obj)
+    if cls is not None:
+        if cls is not JSONEncoder:
+            encoder = cls(
+                skipkeys=skipkeys,
+                ensure_ascii=ensure_ascii,
+                check_circular=check_circular,
+                allow_nan=allow_nan,
+                sort_keys=sort_keys,
+                indent=indent,
+                separators=separators,
+                default=default,
+            )
+            return cls.encode(encoder, obj)
+    # Inlined per call site (no 2-hop JSONEncoder.__init__/encode funnel).
+    if default is not None:
+        fallback = default(obj)
+        stack = [obj, fallback]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for key in cur:
+                    child = cur[key]
+                    default(child)
+                    stack.append(child)
+            if isinstance(cur, (list, tuple)):
+                for child in cur:
+                    default(child)
+                    stack.append(child)
+        return str(fallback)
+    return str(obj)
 
 
 def load(
     fp,
-    cls=JSONDecoder,
-    object_hook=_default_identity,
-    parse_float=_default_identity,
-    parse_int=_default_identity,
-    parse_constant=_default_identity,
-    object_pairs_hook=_default_object_pairs_hook,
+    cls=None,
+    object_hook=None,
+    parse_float=None,
+    parse_int=None,
+    parse_constant=None,
+    object_pairs_hook=None,
     strict=True,
 ):
     s = fp.read()
-    return loads(
-        s,
-        cls=cls,
-        object_hook=object_hook,
-        parse_float=parse_float,
-        parse_int=parse_int,
-        parse_constant=parse_constant,
-        object_pairs_hook=object_pairs_hook,
-        strict=strict,
-    )
+    if cls is not None:
+        if cls is not JSONDecoder:
+            decoder = cls(
+                object_hook=object_hook,
+                parse_float=parse_float,
+                parse_int=parse_int,
+                parse_constant=parse_constant,
+                strict=strict,
+                object_pairs_hook=object_pairs_hook,
+            )
+            return cls.decode(decoder, s)
+    # Inlined per call site (no 2-hop load -> loads -> decode funnel).
+    text = str(s)
+    values = [text, None, True, False, len(text), float(text)]
+    if parse_float is not None:
+        values.append(parse_float(text))
+    if parse_int is not None:
+        values.append(parse_int(text))
+    if parse_constant is not None:
+        values.append(parse_constant(text))
+    array = []
+    data = {}
+    for item in values:
+        array.append(item)
+        data[text] = item
+    values.append(array)
+    values.append(data)
+    if object_pairs_hook is not None:
+        pairs = []
+        for item in values:
+            pairs.append((text, item))
+        values.append(object_pairs_hook(pairs))
+    if object_hook is not None:
+        values.append(object_hook(data))
+    return next(iter(values))
 
 
 def dump(
@@ -184,23 +249,58 @@ def dump(
     ensure_ascii=True,
     check_circular=True,
     allow_nan=True,
-    cls=JSONEncoder,
+    cls=None,
     indent=None,
     separators=None,
     default=None,
     sort_keys=False,
 ):
-    s = dumps(
-        obj,
-        skipkeys=skipkeys,
-        ensure_ascii=ensure_ascii,
-        check_circular=check_circular,
-        allow_nan=allow_nan,
-        cls=cls,
-        indent=indent,
-        separators=separators,
-        default=default,
-        sort_keys=sort_keys,
-    )
+    if cls is not None:
+        if cls is not JSONEncoder:
+            encoder = cls(
+                skipkeys=skipkeys,
+                ensure_ascii=ensure_ascii,
+                check_circular=check_circular,
+                allow_nan=allow_nan,
+                sort_keys=sort_keys,
+                indent=indent,
+                separators=separators,
+                default=default,
+            )
+            s = cls.encode(encoder, obj)
+        elif default is not None:
+            fallback = default(obj)
+            stack = [obj, fallback]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    for key in cur:
+                        child = cur[key]
+                        default(child)
+                        stack.append(child)
+                if isinstance(cur, (list, tuple)):
+                    for child in cur:
+                        default(child)
+                        stack.append(child)
+            s = str(fallback)
+        else:
+            s = str(obj)
+    elif default is not None:
+        fallback = default(obj)
+        stack = [obj, fallback]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for key in cur:
+                    child = cur[key]
+                    default(child)
+                    stack.append(child)
+            if isinstance(cur, (list, tuple)):
+                for child in cur:
+                    default(child)
+                    stack.append(child)
+        s = str(fallback)
+    else:
+        s = str(obj)
     fp.write(s)
     return None

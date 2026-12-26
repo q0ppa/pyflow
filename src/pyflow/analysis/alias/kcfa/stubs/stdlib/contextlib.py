@@ -25,10 +25,6 @@ class AsyncContextDecorator:
 
 
 class _ContextManager(ContextDecorator):
-    def __init__(self, value, gen=None):
-        self._value = value
-        self._gen = gen
-
     def __enter__(self):
         return self._value
 
@@ -41,7 +37,10 @@ class _ContextManager(ContextDecorator):
 def contextmanager(func):
     def wrapper(*args, **kwargs):
         gen = func(*args, **kwargs)
-        return _ContextManager(next(gen), gen)
+        cm = _ContextManager()
+        cm._value = next(gen)
+        cm._gen = gen
+        return cm
 
     wrapper.__wrapped__ = func
     return wrapper
@@ -238,13 +237,12 @@ class asynccontextmanager:
         self.__wrapped__ = func
 
     def __call__(self, *args, **kwargs):
-        return _AsyncContextManager(self.func(*args, **kwargs))
+        cm = _AsyncContextManager()
+        cm._gen = self.func(*args, **kwargs)
+        return cm
 
 
 class _AsyncContextManager(AsyncContextDecorator):
-    def __init__(self, gen):
-        self._gen = gen
-
     async def __aenter__(self):
         return await self._gen.__anext__()
 

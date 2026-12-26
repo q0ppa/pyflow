@@ -82,7 +82,7 @@ class Handler(Filterer):
     def __init__(self, level=0):
         self.level = level
         self.formatter = Formatter()
-        Filterer.__init__(self)
+        self.filters = []
 
     def setLevel(self, level):
         self.level = level
@@ -109,7 +109,9 @@ class StreamHandler(Handler):
     terminator = "\n"
 
     def __init__(self, stream=None):
-        Handler.__init__(self)
+        self.level = 0
+        self.formatter = Formatter()
+        self.filters = []
         self.stream = sys.stderr if stream is None else stream
 
     def setStream(self, stream):
@@ -128,7 +130,10 @@ class StreamHandler(Handler):
 
 class FileHandler(StreamHandler):
     def __init__(self, filename, mode="a", encoding=None, delay=False):
-        StreamHandler.__init__(self, None)
+        self.level = 0
+        self.formatter = Formatter()
+        self.filters = []
+        self.stream = sys.stderr
         self.filename = filename
         self.mode = mode
         self.encoding = encoding
@@ -190,7 +195,7 @@ class Logger(Filterer, _LogMethods):
         self.level = level
         self.parent = None
         self.handlers = []
-        Filterer.__init__(self)
+        self.filters = []
         self.disabled = False
         self.propagate = True
 
