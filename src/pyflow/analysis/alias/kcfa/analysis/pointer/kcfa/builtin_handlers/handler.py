@@ -114,6 +114,7 @@ class BuiltinAPIHandler(
         self._list_append_tail_wired: Set = set()
         self._key_comparisons = {}
         self._pending_key_probes = {}
+        self._string_fold_state = {}
         self._method_handlers: Dict[str, callable] = self._init_method_handlers()
         self._function_handlers: Dict[str, callable] = self._init_function_handlers()
 
@@ -423,6 +424,12 @@ class BuiltinAPIHandler(
             return receiver.builtin_type
         if isinstance(receiver, InstanceObject) and self.state is not None:
             return self.state.builtin_base_name(receiver.class_obj)
+        if isinstance(receiver, ConstantObject):
+            if isinstance(receiver.value, tuple):
+                return "tuple"
+            if isinstance(receiver.value, frozenset):
+                return "set"
+            return None
         if isinstance(receiver, ListObject):
             return "list"
         if isinstance(receiver, (DictObject, DictViewObject)):

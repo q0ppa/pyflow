@@ -315,7 +315,7 @@ class Match:
         return ""
 
     def groups(self, default=None):
-        return tuple(["", default])
+        return tuple(iter(["", default]))
 
     @classmethod
     def __class_getitem__(cls, item):

@@ -366,6 +366,8 @@ class _SequenceBuiltinsMixin:
     @staticmethod
     def _literal_seq_length(obj: "AbstractObject") -> Optional[int]:
         """Return statically known literal sequence length, or ``None``."""
+        if isinstance(obj, ConstantObject) and isinstance(obj.value, tuple):
+            return len(obj.value)
         alloc_site = getattr(obj, "alloc_site", None)
         explicit_len = getattr(alloc_site, "literal_length", None)
         if explicit_len is not None:
@@ -904,6 +906,22 @@ class _SequenceBuiltinsMixin:
             constraints.append(CopyConstraint(source=method_obj.receiver_var, target=call.target))
         return constraints
 
+    def _is_non_int_mul_operand(self, obj: "AbstractObject") -> bool:
+        """Whether ``int.__mul__``/``__rmul__`` should return ``NotImplemented`` for ``obj``."""
+        if self._is_string_like(obj) or self._binary_type(obj) is not None:
+            return True
+        if self._infer_container_type(obj) in {"list", "tuple", "dict", "set", "dict_values"}:
+            return True
+        if isinstance(obj, ConstantObject) and isinstance(obj.value, (float, complex)):
+            return True
+        if getattr(getattr(obj, "alloc_site", None), "kind", None) is AllocKind.FLOAT:
+            return True
+        if isinstance(obj, BuiltinInstanceObject) and obj.builtin_type in {"float", "complex"}:
+            return True
+        if isinstance(obj, InstanceObject) and self.state is not None:
+            return self.state.builtin_base_name(obj.class_obj) not in {"int", "bool"}
+        return False
+
     def _handle_container_binop(
         self,
         scope: "Scope",
@@ -950,6 +968,46 @@ class _SequenceBuiltinsMixin:
                 elif isinstance(value, float):
                     numeric_kind = AllocKind.FLOAT
             if numeric_kind in (AllocKind.INTEGER, AllocKind.BOOLEAN):
+                if method_obj.method_name in {"__truediv__", "__rtruediv__"}:
+                    if call.target:
+                        return [
+                            AllocConstraint(
+                                target=call.target,
+                                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.FLOAT),
+                            )
+                        ]
+                    return []
+                if (
+                    method_obj.method_name in {"__mul__", "__rmul__"}
+                    and call.args
+                    and self._solver is not None
+                ):
+                    if not call.target:
+                        return []
+                    rhs_ctx = self.state.get_variable(scope, context, call.args[0])
+                    emitted_int = False
+
+                    def on_int_mul_rhs(rhs_obj: "AbstractObject") -> None:
+                        nonlocal emitted_int
+                        if emitted_int or self._is_non_int_mul_operand(rhs_obj):
+                            return
+                        emitted_int = True
+                        self._solver.add_constraint(
+                            scope,
+                            context,
+                            AllocConstraint(
+                                target=call.target,
+                                alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.INTEGER),
+                            ),
+                        )
+
+                    self.state.on_each_object(
+                        ("int-mul-rhs", scope, context, call, method_obj),
+                        rhs_ctx,
+                        on_int_mul_rhs,
+                        immediate=True,
+                    )
+                    return []
                 if call.target:
                     return [
                         AllocConstraint(
@@ -1087,7 +1145,13 @@ class _SequenceBuiltinsMixin:
             return self._handle_precise_sequence_add(
                 scope, context, call, method_obj.receiver_var, call.args[0], kind
             )
-        elif isinstance(method_obj.receiver, FrozenSetObject) and self._solver is not None:
+        elif (
+            isinstance(method_obj.receiver, FrozenSetObject)
+            or (
+                isinstance(method_obj.receiver, ConstantObject)
+                and isinstance(method_obj.receiver.value, frozenset)
+            )
+        ) and self._solver is not None:
             result = (
                 method_obj.receiver
                 if method_obj.method_name == "copy"
@@ -1153,53 +1217,90 @@ class _SequenceBuiltinsMixin:
     ) -> List["Constraint"]:
         """Concatenate two lists or tuples while preserving positional keys when sound."""
         seq_cls = ListObject if kind is AllocKind.LIST else TupleObject
-        res_obj = seq_cls(context, AllocSite(stmt=call.stmt, kind=kind))
-        self.state._precise_container_objects.add(res_obj)
         target_ctx = self.state.get_variable(scope, context, call.target)
-        self._solver.handle_new_points_to(
-            target_ctx, scope, PointsToSet.singleton(res_obj, arena=self.state.arena)
-        )
         left_elem = self._make_temp_var("seq_add_left_elem", call)
         right_elem = self._make_temp_var("seq_add_right_elem", call)
         left_ctx = self.state.get_variable(scope, context, left_var)
         right_ctx = self.state.get_variable(scope, context, right_var)
+        left_elem_ctx = self.state.get_variable(scope, context, left_elem)
         right_elem_ctx = self.state.get_variable(scope, context, right_elem)
-        res_elem_only = self.state.raw_field(scope, context, res_obj, elem_only())
-        demoted = False
+        sized_results: dict[int, "AbstractObject"] = {}
+        fallback_obj: Optional["AbstractObject"] = None
+        demoted_fallback = False
 
-        def demote_res(src_obj: Optional["AbstractObject"] = None) -> None:
-            nonlocal demoted
+        def register_res(res_obj: "AbstractObject") -> None:
+            self.state._precise_container_objects.add(res_obj)
+            self._solver.handle_new_points_to(
+                target_ctx, scope, PointsToSet.singleton(res_obj, arena=self.state.arena)
+            )
+
+        def get_sized_res(total_len: int) -> "AbstractObject":
+            res_obj = sized_results.get(total_len)
+            if res_obj is None:
+                res_obj = seq_cls(
+                    context,
+                    AllocSite(
+                        stmt=call.stmt,
+                        kind=kind,
+                        value=total_len,
+                        literal_length=total_len,
+                        positions_complete=True,
+                    ),
+                )
+                sized_results[total_len] = res_obj
+                register_res(res_obj)
+            return res_obj
+
+        def get_fallback_res() -> "AbstractObject":
+            nonlocal fallback_obj
+            if fallback_obj is None:
+                fallback_obj = seq_cls(context, AllocSite(stmt=call.stmt, kind=kind))
+                register_res(fallback_obj)
+            return fallback_obj
+
+        def demote_obj(
+            res_obj: "AbstractObject", src_obj: Optional["AbstractObject"] = None
+        ) -> None:
+            nonlocal demoted_fallback
+            res_elem_only = self.state.raw_field(scope, context, res_obj, elem_only())
             if src_obj is not None:
                 self.state._add_var_points_flow(
                     self.state.raw_field(scope, context, src_obj, elem()),
                     res_elem_only,
                 )
-            if not demoted:
-                demoted = True
-                self.state._add_var_points_flow(
-                    self.state.get_variable(scope, context, left_elem), res_elem_only
-                )
+            if isinstance(res_obj, ListObject):
+                self.state.mark_list_length_mutated(res_obj)
+            if res_obj is fallback_obj and not demoted_fallback:
+                demoted_fallback = True
+                self.state._add_var_points_flow(left_elem_ctx, res_elem_only)
                 self.state._add_var_points_flow(right_elem_ctx, res_elem_only)
 
-        def on_left_obj(left_obj: "AbstractObject") -> None:
-            if (
-                not isinstance(left_obj, (ListObject, TupleObject))
-                or left_obj not in self.state._precise_container_objects
-            ):
-                demote_res(left_obj)
-                return
-            left_len = self._literal_seq_length(left_obj)
-            if left_len is None:
-                demote_res(left_obj)
-                return
+        def wire_pair(
+            res_obj: "AbstractObject",
+            left_obj: "AbstractObject",
+            right_obj: "AbstractObject",
+            left_len: int,
+            right_len: Optional[int],
+            right_mutated: bool,
+        ) -> None:
+            res_elem_only = self.state.raw_field(scope, context, res_obj, elem_only())
             if isinstance(left_obj, ListObject):
-                if self.state.is_list_length_mutated(left_obj):
-                    demote_res(left_obj)
-                    return
+
+                def on_left_mut(
+                    ro_res: "AbstractObject" = res_obj,
+                    lo: "AbstractObject" = left_obj,
+                    ro: "AbstractObject" = right_obj,
+                ) -> None:
+                    demote_obj(ro_res, lo)
+                    self.state._add_var_points_flow(
+                        self.state.raw_field(scope, context, ro, elem()),
+                        self.state.raw_field(scope, context, ro_res, elem_only()),
+                    )
+
                 self.state.dependencies.subscribe_once_nonempty(
-                    ("seq-add-left-len", scope, context, call, res_obj, left_obj),
+                    ("seq-add-left-len", scope, context, call, res_obj, left_obj, right_obj),
                     (("list-length-mutated", left_obj),),
-                    lambda lo=left_obj: demote_res(lo),
+                    on_left_mut,
                 )
             self.state._add_var_points_flow(
                 self.state.raw_field(scope, context, left_obj, elem_only()),
@@ -1210,20 +1311,6 @@ class _SequenceBuiltinsMixin:
                     self.state.raw_field(scope, context, left_obj, key(idx)),
                     self.state.raw_field(scope, context, res_obj, key(idx)),
                 )
-
-        def on_pair(left_obj: "AbstractObject", right_obj: "AbstractObject") -> None:
-            if (
-                not isinstance(left_obj, (ListObject, TupleObject))
-                or left_obj not in self.state._precise_container_objects
-            ):
-                demote_res(left_obj)
-                return
-            left_len = self._literal_seq_length(left_obj)
-            if left_len is None or (
-                isinstance(left_obj, ListObject) and self.state.is_list_length_mutated(left_obj)
-            ):
-                demote_res(left_obj)
-                return
             if (
                 not isinstance(right_obj, (ListObject, TupleObject))
                 or right_obj not in self.state._precise_container_objects
@@ -1233,23 +1320,25 @@ class _SequenceBuiltinsMixin:
                     res_elem_only,
                 )
                 return
-            self.state._add_var_points_flow(
-                self.state.raw_field(scope, context, right_obj, elem_only()),
-                res_elem_only,
-            )
+            if right_mutated:
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, right_obj, elem()),
+                    res_elem_only,
+                )
+                if isinstance(res_obj, ListObject):
+                    self.state.mark_list_length_mutated(res_obj)
+            else:
+                self.state._add_var_points_flow(
+                    self.state.raw_field(scope, context, right_obj, elem_only()),
+                    res_elem_only,
+                )
             max_rhs = max(0, SEQUENCE_POSITION_LIMIT - left_len)
-            right_len = self._literal_seq_length(right_obj)
-            if right_len is not None and not (
-                isinstance(right_obj, ListObject) and self.state.is_list_length_mutated(right_obj)
-            ):
+            if right_len is not None:
                 if isinstance(right_obj, ListObject):
                     self.state.dependencies.subscribe_once_nonempty(
                         ("seq-add-right-len", scope, context, call, res_obj, right_obj),
                         (("list-length-mutated", right_obj),),
-                        lambda ro=right_obj: self.state._add_var_points_flow(
-                            self.state.raw_field(scope, context, ro, elem()),
-                            res_elem_only,
-                        ),
+                        lambda ro_res=res_obj, ro=right_obj: demote_obj(ro_res, ro),
                     )
                 rhs_count = min(right_len, max_rhs)
             else:
@@ -1260,14 +1349,48 @@ class _SequenceBuiltinsMixin:
                     self.state.raw_field(scope, context, res_obj, key(left_len + j)),
                 )
 
-        self.state.on_each_object(
-            ("seq-add-left", scope, context, call, res_obj),
-            left_ctx,
-            on_left_obj,
-            immediate=True,
-        )
+        def on_pair(left_obj: "AbstractObject", right_obj: "AbstractObject") -> None:
+            left_precise = (
+                isinstance(left_obj, (ListObject, TupleObject))
+                and left_obj in self.state._precise_container_objects
+            )
+            left_len = self._literal_seq_length(left_obj) if left_precise else None
+            left_mutated = isinstance(left_obj, ListObject) and self.state.is_list_length_mutated(
+                left_obj
+            )
+            if not left_precise or left_len is None or left_mutated:
+                demote_obj(get_fallback_res(), left_obj)
+                return
+
+            right_precise = (
+                isinstance(right_obj, (ListObject, TupleObject))
+                and right_obj in self.state._precise_container_objects
+            )
+            right_len = self._literal_seq_length(right_obj) if right_precise else None
+            right_mutated = isinstance(right_obj, ListObject) and self.state.is_list_length_mutated(
+                right_obj
+            )
+            if right_mutated:
+                right_len = None
+
+            left_complete = getattr(left_obj.alloc_site, "positions_complete", None) is not False
+            right_complete = (
+                right_precise
+                and getattr(right_obj.alloc_site, "positions_complete", None) is not False
+            )
+            if (
+                right_len is not None
+                and left_complete
+                and right_complete
+                and left_len + right_len <= SEQUENCE_POSITION_LIMIT
+            ):
+                res_obj = get_sized_res(left_len + right_len)
+            else:
+                res_obj = get_fallback_res()
+            wire_pair(res_obj, left_obj, right_obj, left_len, right_len, right_mutated)
+
         self.state.on_each_pair(
-            ("seq-add-pair", scope, context, call, res_obj),
+            ("seq-add-pair", scope, context, call),
             left_ctx,
             right_ctx,
             on_pair,

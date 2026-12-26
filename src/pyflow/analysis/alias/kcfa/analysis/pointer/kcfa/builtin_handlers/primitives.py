@@ -56,6 +56,12 @@ logger = logging.getLogger(__name__)
 EXCEPTION_BUILTINS = BUILTIN_EXCEPTION_NAMES
 _PCT_MAPPING_KEY_RE_STR = re.compile(r"%\(([^)]+)\)")
 _PCT_MAPPING_KEY_RE_BYTES = re.compile(rb"%\(([^)]+)\)")
+_FOLDABLE_STRING_METHODS = frozenset(
+    {"strip", "lstrip", "rstrip", "replace", "removeprefix", "removesuffix"}
+)
+_MAX_FOLDED_STRING_RESULTS = 32
+_MAX_FOLDED_STRING_LEN = 128
+_MAX_FOLDED_STRING_COMBOS = 128
 
 
 class _PrimitiveBuiltinsMixin:
@@ -1485,6 +1491,9 @@ class _PrimitiveBuiltinsMixin:
             and call.args
         ):
             self._install_user_special_method_call(scope, context, call, call.args[0], "__index__")
+        folded = self._try_fold_string_method(scope, context, call, method_obj)
+        if folded is not None:
+            return constraints + folded
         if method_obj.method_name not in {"decode", "hex"} and self._binary_type(
             method_obj.receiver
         ):
@@ -1497,6 +1506,180 @@ class _PrimitiveBuiltinsMixin:
                 )
             )
         return constraints
+
+    def _try_fold_string_method(
+        self,
+        scope: "Scope",
+        context: "AbstractContext",
+        call: "CallConstraint",
+        method_obj: "BuiltinMethodObject",
+    ) -> Optional[List["Constraint"]]:
+        """Constant-fold bounded ``str``/``bytes`` transform methods with sound fallback."""
+        method_name = method_obj.method_name
+        if (
+            method_name not in _FOLDABLE_STRING_METHODS
+            or not call.target
+            or self._solver is None
+            or call.kwargs
+            or any(call.starred)
+            or self._binary_type(method_obj.receiver) == "bytearray"
+        ):
+            return None
+        nargs = len(call.args)
+        if method_name in {"strip", "lstrip", "rstrip"}:
+            if nargs > 1:
+                return None
+        elif method_name in {"removeprefix", "removesuffix"}:
+            if nargs != 1:
+                return None
+        elif method_name == "replace":
+            if nargs not in (2, 3):
+                return None
+
+        recv = getattr(method_obj, "receiver", None)
+        if isinstance(recv, ConstantObject) and isinstance(recv.value, (str, bytes)):
+            is_bytes = isinstance(recv.value, bytes)
+            fixed_recv_vals: Optional[Tuple[Any, ...]] = (recv.value,)
+            receiver_ctx = None
+        elif (
+            isinstance(recv, BuiltinInstanceObject)
+            and recv.builtin_type in {"str", "bytes"}
+            and getattr(method_obj, "receiver_var", None) is not None
+        ):
+            is_bytes = recv.builtin_type == "bytes"
+            fixed_recv_vals = None
+            receiver_ctx = self.state.get_variable(scope, context, method_obj.receiver_var)
+        else:
+            return None
+
+        from itertools import product
+
+        expected_cls = bytes if is_bytes else str
+        solver = self._solver
+        state = self.state
+        target_ctx = state.get_variable(scope, context, call.target)
+        arg_ctxs = tuple(state.get_variable(scope, context, arg) for arg in call.args)
+        watched = ((receiver_ctx,) if receiver_ctx is not None else ()) + arg_ctxs
+        emitted_values, _, _ = site_state = self._string_fold_state.setdefault(
+            (scope, context, call, is_bytes), [set(), False, False]
+        )
+
+        def emit_fallback() -> None:
+            if site_state[1]:
+                return
+            site_state[1] = True
+            if is_bytes:
+                self._emit_binary_value(scope, context, call, call.target, "bytes")
+            else:
+                solver.add_constraint(
+                    scope,
+                    context,
+                    AllocConstraint(
+                        target=call.target,
+                        alloc_site=AllocSite(stmt=call.stmt, kind=AllocKind.STRING),
+                    ),
+                )
+
+        def emit_fold() -> None:
+            if receiver_ctx is not None:
+                recv_objs = list(state.get_points_to(receiver_ctx))
+                if not recv_objs:
+                    return
+                text_set: Set[Any] = set()
+                for obj in recv_objs:
+                    if isinstance(obj, ConstantObject) and isinstance(obj.value, expected_cls):
+                        text_set.add(obj.value)
+                    else:
+                        emit_fallback()
+                texts = sorted(text_set)
+            else:
+                texts = list(fixed_recv_vals)  # type: ignore[arg-type]
+
+            arg_choices: List[List[Any]] = []
+            for idx, actx in enumerate(arg_ctxs):
+                aobjs = list(state.get_points_to(actx))
+                if not aobjs:
+                    return
+                vals: Set[Any] = set()
+                allow_none = method_name in {"strip", "lstrip", "rstrip"}
+                expect_count = method_name == "replace" and idx == 2
+                for obj in aobjs:
+                    if not isinstance(obj, ConstantObject):
+                        emit_fallback()
+                        continue
+                    val = obj.value
+                    if expect_count:
+                        if isinstance(val, int) and not isinstance(val, bool):
+                            vals.add(val)
+                        else:
+                            emit_fallback()
+                    elif allow_none and val is None:
+                        vals.add(None)
+                    elif isinstance(val, expected_cls):
+                        vals.add(val)
+                    else:
+                        emit_fallback()
+                arg_choices.append(sorted(vals, key=lambda v: (0, 0) if v is None else (1, v)))
+
+            if not texts or any(not choices for choices in arg_choices) or site_state[2]:
+                return
+            total = len(texts)
+            for choices in arg_choices:
+                total *= len(choices)
+                if total > _MAX_FOLDED_STRING_COMBOS:
+                    emit_fallback()
+                    site_state[2] = True
+                    return
+
+            produced: List[Any] = []
+            for text in texts:
+                fn = getattr(text, method_name)
+                for args in product(*arg_choices):
+                    try:
+                        res_val = fn(*args)
+                    except (TypeError, ValueError, OverflowError):
+                        emit_fallback()
+                        continue
+                    if (
+                        not isinstance(res_val, expected_cls)
+                        or len(res_val) > _MAX_FOLDED_STRING_LEN
+                    ):
+                        emit_fallback()
+                        site_state[2] = True
+                        return
+                    if res_val in emitted_values:
+                        continue
+                    if len(emitted_values) >= _MAX_FOLDED_STRING_RESULTS:
+                        emit_fallback()
+                        site_state[2] = True
+                        return
+                    emitted_values.add(res_val)
+                    produced.append(res_val)
+            if produced:
+                const_objs = [
+                    ConstantObject(
+                        context,
+                        AllocSite(stmt=call.stmt, kind=AllocKind.CONSTANT),
+                        val,
+                    )
+                    for val in produced
+                ]
+                solver.handle_new_points_to(
+                    target_ctx,
+                    scope,
+                    PointsToSet.from_objects(const_objs, arena=state.arena),
+                )
+
+        if watched:
+            state.dependencies.subscribe(
+                ("str-fold", scope, context, call, method_obj),
+                watched,
+                emit_fold,
+                run_initial=True,
+            )
+        else:
+            emit_fold()
+        return []
 
     def _install_str_format_field_accesses(
         self,
