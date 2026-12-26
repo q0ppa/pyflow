@@ -589,6 +589,45 @@ class _SolverModulesMixin:
             else:
                 self._closed_function_summaries.update(payload.closed_functions)
 
+        self._reconcile_redirected_scc_members()
+
+    def _reconcile_redirected_scc_members(self) -> None:
+        """Forward unseen hydrated facts from redirected SCC members onto ``rep``."""
+        pfg = self.state.pointer_flow_graph
+        redirs = pfg._redirections
+        if not redirs:
+            return
+        state = self.state
+        env = state._env
+        empty_pts = state._empty_pts
+        for member, rep in list(redirs.items()):
+            rep = pfg.get_representative(rep)
+            m_var = member.var
+            r_var = rep.var
+            m_var_pts = env.get(m_var, empty_pts)
+            m_node_pts = env.get(member, empty_pts)
+            r_pts = env.get(r_var, empty_pts)
+            var_differs = m_var_pts is not r_pts and m_var_pts != r_pts
+            node_differs = (
+                m_node_pts is not empty_pts and m_node_pts is not r_pts and m_node_pts != r_pts
+            )
+            if not var_differs and not node_differs:
+                continue
+            # Hydrated summaries can write directly into a redirected SCC
+            # member whose outgoing edges moved to ``rep``. Forward any unseen
+            # facts through ``rep`` on the worklist and align ``member`` to
+            # ``rep`` so ``scc_values`` holds even when ``rep`` is widened.
+            delta = m_var_pts - r_pts
+            if m_node_pts is not empty_pts:
+                delta = delta.union(m_node_pts - r_pts)
+            if not delta.is_empty():
+                node_scope = r_var.scope if isinstance(rep, NormalNode) else None
+                state._worklist.add((node_scope, rep, delta))
+            if node_differs:
+                state.replace_points_to(member, r_pts)
+            if var_differs:
+                state.replace_points_to(m_var, r_pts)
+
     def _mark_truncated_import_effects(self, module_ir, imported_modules, message):
         graph = self.state.scope_manager.module_graph
         pending = [module_ir, *imported_modules]

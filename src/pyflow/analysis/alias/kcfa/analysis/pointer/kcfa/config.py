@@ -20,7 +20,12 @@ class Config:
     """Analysis configuration.
 
     Attributes:
-        context_policy: Context sensitivity policy string
+        context_policy: Context sensitivity policy string (low-level default
+            is ``"2-cfa"``; the high-level ``bridge.PointerAnalysis`` API
+            defaults to ``k=1`` / ``"1-cfa"``).
+        index_sensitive: Keep mapping keys and a bounded prefix of sequence
+            positions distinct (low-level default is ``False``; the high-level
+            ``bridge.PointerAnalysis`` API passes ``True``).
         max_iterations: Maximum solver iterations
         max_points_to_size: Widening threshold for points-to sets
         verbose: Enable verbose logging

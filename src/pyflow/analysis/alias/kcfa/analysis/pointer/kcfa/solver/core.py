@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import gc
 import logging
 import random
+import threading
 from collections import defaultdict, deque
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, TYPE_CHECKING
 
@@ -79,10 +82,53 @@ from ..unknown_tracker import UnknownKind, UnknownTracker
 from ..variable import FieldAccess, Variable, VariableFactory, VariableKind
 
 from .modules import _SolverModulesMixin
+
+_ORIG_MIXIN_HYDRATE_SCC_PAYLOAD = _SolverModulesMixin._hydrate_scc_payload
 from .query import SolverQuery
 from ..propagators.base import PropagatorChain, build_default_propagators
 
 logger = logging.getLogger(__name__)
+
+_GC_TUNING_LOCK = threading.RLock()
+_GC_TUNING_DEPTH = 0
+_GC_SAVED_THRESHOLD: Optional[Tuple[int, int, int]] = None
+_SOLVER_GC_THRESHOLD: Tuple[int, int, int] = (50_000, 50, 50)
+
+
+@contextlib.contextmanager
+def _tuned_gc_threshold(threshold: Tuple[int, int, int] = _SOLVER_GC_THRESHOLD):
+    """Temporarily raise cyclic GC thresholds across a solve.
+
+    Uses a lock and depth counter so nested ``solve_dependency_scc`` solves
+    share a single threshold raise and restore the caller's exact threshold on
+    exit, including on exception. Never enables disabled GC or lowers higher
+    caller thresholds.
+    """
+    global _GC_TUNING_DEPTH, _GC_SAVED_THRESHOLD
+    with _GC_TUNING_LOCK:
+        if _GC_TUNING_DEPTH == 0:
+            current = gc.get_threshold()
+            if gc.isenabled() and current[0] > 0:
+                target = (
+                    max(current[0], threshold[0]),
+                    0 if current[1] == 0 else max(current[1], threshold[1]),
+                    0 if current[2] == 0 else max(current[2], threshold[2]),
+                )
+                if target != current:
+                    _GC_SAVED_THRESHOLD = current
+                    gc.set_threshold(*target)
+        _GC_TUNING_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _GC_TUNING_LOCK:
+            _GC_TUNING_DEPTH -= 1
+            if _GC_TUNING_DEPTH == 0:
+                saved = _GC_SAVED_THRESHOLD
+                _GC_SAVED_THRESHOLD = None
+                if saved is not None and gc.get_threshold() != saved:
+                    gc.set_threshold(*saved)
+
 
 #: Solver-synthesised call targets.  An empty points-to set means an optional
 #: protocol hook is absent, or that the instance-construction plumbing found no
@@ -148,14 +194,42 @@ class _DeadGuardedVarsSet(set):
         self._dirty = True
         return elem
 
+    def __ior__(self, other: Any) -> "_DeadGuardedVarsSet":
+        if not isinstance(other, (set, frozenset)):
+            return NotImplemented
+        self.update(other)
+        return self
+
+    def __isub__(self, other: Any) -> "_DeadGuardedVarsSet":
+        if not isinstance(other, (set, frozenset)):
+            return NotImplemented
+        self.difference_update(other)
+        return self
+
+    def __iand__(self, other: Any) -> "_DeadGuardedVarsSet":
+        if not isinstance(other, (set, frozenset)):
+            return NotImplemented
+        self.intersection_update(other)
+        return self
+
+    def __ixor__(self, other: Any) -> "_DeadGuardedVarsSet":
+        if not isinstance(other, (set, frozenset)):
+            return NotImplemented
+        self.symmetric_difference_update(other)
+        return self
+
     def clear(self) -> None:
         if self:
             super().clear()
             self._pending_adds.clear()
             self._dirty = True
+        elif self._pending_adds:
+            self._pending_adds.clear()
 
     def update(self, *others: Iterable[Any]) -> None:
         for other in others:
+            if other is self:
+                continue
             for elem in other:
                 self.add(elem)
 
@@ -172,7 +246,10 @@ class _DeadGuardedVarsSet(set):
             self._dirty = True
 
     def symmetric_difference_update(self, other: Iterable[Any]) -> None:
-        super().symmetric_difference_update(other)
+        items = set(other)
+        if not items:
+            return
+        super().symmetric_difference_update(items)
         self._dirty = True
 
 
@@ -1165,7 +1242,7 @@ class PointerSolver(_SolverModulesMixin):
         from ..heap_policy import allocating
 
         # Low-level callers and isolated SCC solvers can bypass the driver.
-        with allocating(self.config.allocation_policy):
+        with allocating(self.config.allocation_policy), _tuned_gc_threshold():
             self._solve()
 
     def _solve(self) -> None:
@@ -1696,46 +1773,19 @@ class PointerSolver(_SolverModulesMixin):
         is_summary_solver: bool,
         handle_closability: bool,
     ) -> None:
-        super()._hydrate_scc_payload(
+        super_hydrate = super()._hydrate_scc_payload
+        super_hydrate(
             payload,
             summary=summary,
             module_ir=module_ir,
             is_summary_solver=is_summary_solver,
             handle_closability=handle_closability,
         )
-        pfg = self.state.pointer_flow_graph
-        redirs = pfg._redirections
-        if not redirs:
-            return
-        state = self.state
-        env = state._env
-        empty_pts = state._empty_pts
-        for member, rep in list(redirs.items()):
-            m_var = member.var
-            r_var = rep.var
-            m_var_pts = env.get(m_var, empty_pts)
-            m_node_pts = env.get(member, empty_pts)
-            r_pts = env.get(r_var, empty_pts)
-            var_differs = m_var_pts is not r_pts and m_var_pts != r_pts
-            node_differs = (
-                m_node_pts is not empty_pts and m_node_pts is not r_pts and m_node_pts != r_pts
-            )
-            if not var_differs and not node_differs:
-                continue
-            # Hydrated summaries can write directly into a redirected SCC
-            # member whose outgoing edges moved to ``rep``. Forward any unseen
-            # facts through ``rep`` on the worklist and align ``member`` to
-            # ``rep`` so ``scc_values`` holds even when ``rep`` is widened.
-            delta = m_var_pts - r_pts
-            if m_node_pts is not empty_pts:
-                delta = delta.union(m_node_pts - r_pts)
-            if not delta.is_empty():
-                node_scope = r_var.scope if isinstance(rep, NormalNode) else None
-                state._worklist.add((node_scope, rep, delta))
-            if node_differs:
-                state.replace_points_to(member, r_pts)
-            if var_differs:
-                state.replace_points_to(m_var, r_pts)
+        # ``_SolverModulesMixin._hydrate_scc_payload`` reconciles redirected
+        # SCC members itself; keep this fallback only when a test monkeypatches
+        # the mixin method directly.
+        if getattr(super_hydrate, "__func__", None) is not _ORIG_MIXIN_HYDRATE_SCC_PAYLOAD:
+            self._reconcile_redirected_scc_members()
 
     def _apply_dynamic(
         self, scope: "Scope", node: "PointerFlowNode", pts: "PointsToSet"

@@ -71,7 +71,9 @@ class PointerAnalysis(AnalysisDriver):
             debug_monitor=self.debug_monitor,
             worklist_policy=self.kcfa_config.worklist_policy,
             worklist_seed=self.kcfa_config.worklist_seed,
+            record_semantic_events=self.kcfa_config.record_semantic_events,
         )
+        self.state.config = self.kcfa_config
 
         # Initialize PFG with debug monitor
         from .pointer_flow_graph import PointerFlowGraph
@@ -101,8 +103,9 @@ class PointerAnalysis(AnalysisDriver):
 
     def analyze(self, entry_scope: IRScope, prev_results: Dict[str, Any]) -> "AnalysisResult":
         from .heap_policy import allocating
+        from .solver.core import _tuned_gc_threshold
 
-        with allocating(self.context_selector.allocation_policy):
+        with allocating(self.context_selector.allocation_policy), _tuned_gc_threshold():
             return self._analyze(entry_scope, prev_results)
 
     def _analyze(self, entry_scope: IRScope, prev_results: Dict[str, Any]) -> "AnalysisResult":
